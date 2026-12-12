@@ -1,0 +1,1647 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/main.cpp b/elegoo/extras/ai_camera/main.cpp
+index a9d2cf7..8891e28 100644
+--- a/elegoo/extras/ai_camera/main.cpp
++++ b/elegoo/extras/ai_camera/main.cpp
+@@ -23,13 +23,12 @@ void cleanup() {
+     }
+ }
+ 
++volatile std::sig_atomic_t shutdown_requested = 0;
++
+ void signal_handler(int signum) {
+-    std::cout << "Received signal: " << signum << ". Initiating cleanup..." << std::endl;
+-    cleanup();
+-    std::exit(EXIT_FAILURE);
++    shutdown_requested = 1;
+ }
+ 
+-
+ int main(int argc, char const *argv[]) {
+   std::atexit(cleanup);
+ 
+diff --git a/elegoo/extras/ai_camera/module/base/camera_base.h b/elegoo/extras/ai_camera/module/base/camera_base.h
+index 9cc4cfa..7cb166f 100644
+--- a/elegoo/extras/ai_camera/module/base/camera_base.h
++++ b/elegoo/extras/ai_camera/module/base/camera_base.h
+@@ -25,6 +25,7 @@ class CameraBase {
+ 
+   virtual void Start() = 0;
+   virtual void Stop() = 0;
++  virtual bool IsReady() const { return false; }
+   virtual void StartMjpgStream() {}
+   virtual void StartH264Stream() {}
+   virtual void StopMjpgStream() {}
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index b9ae101..fc8ad68 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -9,6 +9,8 @@
+  *****************************************************************************/
+ 
+  #include <random>
++#include <thread>
++#include <chrono>
+ #include "ai_camera.h"
+ #include "uvc_camera_without_uart.h"
+ #include "camera_execption.h"
+@@ -42,6 +44,7 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+                 [this](unsigned char *frame, int *size) {
+                     if (this->camera_) {
+                         return this->camera_->GetFrameOfMjpeg(frame, size);
++                   } else { return false;
+                     }
+               });
+ 
+@@ -49,6 +52,7 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+               [this](unsigned char *frame, int *size) {
+                 if (this->camera_) {
+                   return this->camera_->GetFrameOfH264(frame, size);
++                 } else { return false;
+                 }
+               });
+ 
+@@ -56,7 +60,9 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+ template <typename CameraT>
+ AICamera<CameraT>::~AICamera() {
+     SPDLOG_INFO("time_id: {}", time_id);
+-    loop_->killTimer(time_id);
++    if (loop_ && time_id) loop_->killTimer(time_id);
++    if (rtc_streamer_) rtc_streamer_.reset();
++    if (video_streamer_) video_streamer_.reset();
+     if (pic_buf_) {
+         delete []pic_buf_;
+     }
+@@ -83,6 +89,10 @@ void AICamera<CameraT>::Start()
+     try
+     {
+         SPDLOG_INFO("AICamera 打开");
++        if (camera_) {
++            camera_->Start();
++        }
++        if (!camera_ || !camera_->IsReady()) return;
+         if (this->loop_)
+         {
+             time_id = this->loop_->setInterval(
+@@ -90,9 +100,6 @@ void AICamera<CameraT>::Start()
+                 std::bind(&AICamera::TimerHandle, this, std::placeholders::_1));
+                 SPDLOG_INFO("time_id: {}", time_id);
+         }
+-        if (camera_) {
+-            camera_->Start();
+-        }
+         if (video_streamer_) {
+             video_streamer_->start();
+         }
+@@ -137,7 +144,7 @@ void AICamera<CameraT>::TimerHandle(hv::TimerID id) {
+             this->video_streamer_->restart();
+         }
+     }
+-    else if (!this->video_streamer_->isAlive() && video_stream_ip_.length() > 4 ) {
++    else if (this->video_streamer_ && !this->video_streamer_->isAlive() && video_stream_ip_.length() > 4 ) {
+         this->video_streamer_->restart();
+     }
+ 
+@@ -298,9 +305,11 @@ void AICamera<CameraT>::TimeLapseSavePicture(json &j_respond, int index) {
+     }
+     int length = 0;
+     bool get_frame = false;
++        int capture_attempts = 0;
+     do {
++        length = PIC_MAX_SIZE;
+         get_frame = this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length);
+-    }while (!get_frame);
++        if (!get_frame) std::this_thread::sleep_for(std::chrono::milliseconds(20)); }while (!get_frame && ++capture_attempts < 60);
+ 
+     if (get_frame)
+     {
+@@ -321,6 +330,7 @@ void AICamera<CameraT>::TimeLapseSavePicture(json &j_respond, int index) {
+ }
+ template <typename CameraT>
+ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
++    std::lock_guard<std::mutex> lock(this->jpeg_write_mutex_);
+     if (this->camera_ && aiCameraInfo_.isTimelapsePhotographyActive_) {
+         this->aiCameraInfo_.isTimelapsePhotographyActive_ = false;
+         #if REAL_TIME_SAVE_VIDEO
+@@ -334,7 +344,25 @@ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
+               MessageCmdFailed(j_respond);
+             }
+         #else
+-            if (time_lapse_video_->Close()) {
++            if (time_lapse_video_ && time_lapse_video_->IsComplete()) {
++                try {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
++                    this->camera_->DiscardPendingMjpegFrames();
++                    for (int attempt = 0; attempt < 30; ++attempt) {
++                        int length = PIC_MAX_SIZE;
++                        if (this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length) && length > 0 && length <= PIC_MAX_SIZE) {
++                            if (time_lapse_video_->CaptureFinal(this->pic_buf_, length)) {
++                                SPDLOG_INFO("Final timelapse picture saved");
++                                break;
++                            }
++                        }
++                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++                    }
++                } catch (const std::exception& e) {
++                    SPDLOG_WARN("Final timelapse capture failed: {}", e.what());
++                }
++            }
++            if (time_lapse_video_ && time_lapse_video_->Close()) {
+                 j_respond["result"] = "ok";
+                 j_respond["status"] = "TimeLapseStop";
+                 j_respond["video_name"] = time_lapse_video_->GetPicName();
+@@ -410,7 +438,8 @@ void AICamera<CameraT>::TimeLapseComposite(json &params, json &j_respond) {
+                             this->respond_msg_(json_string);
+                             SPDLOG_INFO("Composite video progress [{}] ", progress);
+                         });
+-                if (encoder->encode_from_directory(pic_dir_link, video_path_, CAMERA_FARME_WIDTH, CAMERA_FARME_HIGHT, VIDEO_FPS)) {
++                const bool encoding_ok = encoder->encode_from_directory(pic_dir_link, video_path_, CAMERA_FARME_WIDTH, CAMERA_FARME_HIGHT, VIDEO_FPS);
++                if (encoding_ok) {
+                     SPDLOG_INFO("✅ Video saved to {}", video_path_);
+                     video_size = CommonTools::getFileSize(video_path_);
+                     MessageCompositeVideoFinish(camera_status, video_name, video_path_, video_size);
+@@ -434,9 +463,11 @@ void AICamera<CameraT>::TimeLapseComposite(json &params, json &j_respond) {
+                 SPDLOG_INFO("cmd {}", cmd);
+                 std::system(cmd.c_str());
+ 
++                if (encoding_ok) {
+                 cmd = "rm -rf \'" + pic_dir + "\'";
+                 SPDLOG_INFO("cmd {}", cmd);
+                 std::system(cmd.c_str());
++                }
+             }
+         #endif
+     else
+@@ -453,13 +484,17 @@ void AICamera<CameraT>::AiDetection(json &params, json &j_respond) {
+         std::string token = "";
+         std::string printer_id = "";
+         std::string print_id = "";
++        std::unique_ptr<unsigned char[]> ai_buffer(new unsigned char[PIC_MAX_SIZE]);
+         int length = 0;
+         bool get_frame = false;
++        int capture_attempts = 0;
+         do {
+-            get_frame = this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length);
+-        }while (!get_frame);
++        length = PIC_MAX_SIZE;
++            get_frame = this->camera_->GetFrameOfMjpeg(ai_buffer.get(), &length);
++            if (!get_frame) std::this_thread::sleep_for(std::chrono::milliseconds(20)); }while (!get_frame && ++capture_attempts < 60);
+ 
+-        if(SuperDetectionTest(token, printer_id, print_id, pic_buf_, length, j_respond) == 0)
++        if (!get_frame || length <= 0 || length > PIC_MAX_SIZE) { MessageCmdFailed(j_respond, "AiDetection", "GetFrameOfMjpeg failed"); return; }
++        if(SuperDetectionTest(token, printer_id, print_id, ai_buffer.get(), length, j_respond) == 0)
+         {
+             MessageCmdSuccess(j_respond, "AiDetection");
+         }
+@@ -516,7 +551,6 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+                 SPDLOG_INFO("new appid: {} license: {} token: {} channel: {} uid: {}", appid, license, token, channel, uid);
+ 
+                 RtcMonitorStart(j_respond, appid, license, token, channel, uid);
+-                MessageCmdSuccess(j_respond, "RtcMonitorStart");
+             }
+         }
+         else if (params["status"] == "refresh")
+@@ -528,23 +562,19 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+             }
+             token = params["token"];
+             RtcMonitorRefresh(j_respond, token);
+-            MessageCmdSuccess(j_respond, "RtcMonitorRefresh");
+         }
+         else if (params["status"] == "stop")
+         {
+-            this->camera_->StopH264Stream();
+             RtcMonitorStop(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorStop");
++            this->camera_->StopH264Stream();
+         }
+         else if (params["status"] == "pause")
+         {
+             RtcMonitorPause(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorPause");
+         }
+         else if (params["status"] == "resume")
+         {
+             RtcMonitorResume(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorResume");
+         }
+ 
+         else
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.h b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+index 8f839ec..b09c596 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.h
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+@@ -43,6 +43,7 @@ class AICamera : public CameraBase {
+ 
+   void Start() override;
+   void Stop() override;
++  bool IsReady() const override { return camera_ && camera_->IsReady(); }
+ 
+   void RegisterRespondFun(RespondMsg respond_msg) override;
+   void CmdHandle(json &j_requset, json &j_respond) override;
+@@ -72,7 +73,7 @@ class AICamera : public CameraBase {
+  private:
+   int timer_delay_ms_{5*1000};
+ 
+-  hv::TimerID time_id;
++  hv::TimerID time_id{};
+   std::string video_name_;
+   std::string video_stream_ip_;
+   unsigned char * pic_buf_{nullptr};
+diff --git a/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h b/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
+index bd767d0..ef35b92 100644
+--- a/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
++++ b/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
+@@ -13,7 +13,7 @@
+ #include <iostream>
+ 
+ namespace znp {
+-#define PIC_MAX_SIZE 1 * 100 * 1024
++#define PIC_MAX_SIZE (512*1024)
+ #define TIME_LAPSE_PIC_PATH "/opt/usr/picture/"
+ #define TIME_LAPSE_VIDEO_PATH "/opt/usr/video/"
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
+index ef28ddf..a193417 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
+@@ -20,6 +20,7 @@ UvcCamera::UvcCamera() {
+  }
+  
+  UvcCamera::~UvcCamera() {
++    StopH264Stream();
+     StopMjpgStream();
+     SPDLOG_INFO("UvcCamera Close\n");
+  }
+@@ -135,7 +136,7 @@ bool UvcCamera::GetFrameOfH264(unsigned char* pBuf, int* pLen) {
+     return false;
+   }
+   if (this->videoListH264_->ReadOneFrame(pBuf, pLen)) {
+-      SPDLOG_ERROR("ReadOneFrame H264 error!");
++      // Frame acquisition failures are counted by the RTC streamer.
+       return false;
+   }
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+index c95d39b..67b593f 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+@@ -33,6 +33,8 @@
+   void StopH264Stream(void);
+ 
+   bool GetFrameOfMjpeg(unsigned char* pBuf, int* pLen);
++   void DiscardPendingMjpegFrames() { if (videoListMjpg_) videoListMjpg_->DiscardPendingFrames(); }
++   bool IsReady() const { return v4l2_MJPG_ && v4l2_MJPG_->IsOpen(); }
+   bool GetFrameOfH264(unsigned char* pBuf, int* pLen);
+   bool VideoStreamMjpgInit(void);
+   bool VideoStreamMjpgDeinit(void);
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_config_info.h b/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
+index 9306764..14744ee 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
+@@ -14,11 +14,11 @@
+ #include <iostream>
+ #include <string>
+ 
+-#define CAMERA_FPS 20
++#define CAMERA_FPS 30
+ #define VIDEO_FPS 30
+ #define CAMERA_UART_BOAD 115200
+-#define CAMERA_FARME_WIDTH 640
+-#define CAMERA_FARME_HIGHT 360
++#define CAMERA_FARME_WIDTH 1280
++#define CAMERA_FARME_HIGHT 720
+ #define CAMERA_UART_TIMEOUT_MS 5*1000
+ #define CAMERA_UART_OFFLINE_MS 10*1000
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+index fee3e28..ab3fb33 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+@@ -1,3 +1,4 @@
++#include <poll.h>
+ /***************************************************************************** 
+  * @Author       : Jack
+  * @Date         : 2024-10-31 21:52:39
+@@ -29,13 +30,13 @@ V4L2::V4L2(const char* device_name, int video_width, int video_hight,
+ }
+ 
+ V4L2::~V4L2() { 
+-  if (IsOpen()) this->Stop(); 
++  this->Stop();
+ }
+ 
+ void V4L2::Start() {
+   if (this->Open()) {
+     this->isAlive_ = true;
+-    CreateNewThread([this]() { GetFramesThread();},  2*1024*1024, "V4L2"+device_);
++    capture_thread_ = std::thread([this]() { GetFramesThread(); });
+   }
+   else {
+     SPDLOG_ERROR("Open failed");
+@@ -91,9 +92,10 @@ bool V4L2::Open() {
+ }
+ 
+ void V4L2::Close() {
+-  if ((this->isAlive_) && (this->fd_ < 0)) {
+-    this->isAlive_ = false;
+-  }
++  isAlive_ = false;
++  if (capture_thread_.joinable()) capture_thread_.join();
++  std::lock_guard<std::mutex> lock(video_ioctl_mutex_);
++  if (fd_ < 0) return;
+   StopStreaming();
+   UnmapBuffers();
+   CloseDevice();
+@@ -206,6 +208,8 @@ bool V4L2::SetFormat() {
+     return false;
+   }
+ 
++  SPDLOG_INFO("Negotiated resolution: {}x{}, format: {}, sizeimage: {}", fmt.fmt.pix.width, fmt.fmt.pix.height, fmt.fmt.pix.pixelformat, fmt.fmt.pix.sizeimage);
++  if (fmt.fmt.pix.width != video_width_ || fmt.fmt.pix.height != video_hight_ || fmt.fmt.pix.pixelformat != video_format_) { SPDLOG_ERROR("Unexpected V4L2 format"); return false; }
+   memset(&stream_param, 0, sizeof(stream_param));
+   stream_param.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+ 
+@@ -216,6 +220,7 @@ bool V4L2::SetFormat() {
+       SPDLOG_ERROR("VIDIOC_S_PARM");
+       return false;
+   }
++  SPDLOG_INFO("Negotiated frame interval: {}/{} seconds", stream_param.parm.capture.timeperframe.numerator, stream_param.parm.capture.timeperframe.denominator);
+   SPDLOG_INFO("Set Format success!");
+   return true;
+ }
+@@ -234,6 +239,9 @@ bool V4L2::RequestBuffers() {
+   if (ioctl(this->fd_, VIDIOC_REQBUFS, &req) < 0) {
+     SPDLOG_ERROR("Error requesting buffers: {}", std::string(strerror(errno)));
+     return false;
++  } else if (req.count < BUFFER_COUNT) {
++    SPDLOG_ERROR("Insufficient V4L2 buffers: {}", req.count);
++    return false;
+   } else {
+     return true;
+   }
+@@ -262,6 +270,7 @@ bool V4L2::MapBuffers() {
+       SPDLOG_ERROR("Error mapping buffer: {}", std::string(strerror(errno)));
+       return false;
+     }
++    this->buffer_lengths_[i] = this->buf_.length;
+     // 确保每个缓冲区都被排队
+     if (ioctl(this->fd_, VIDIOC_QBUF, &this->buf_) < 0) {
+         SPDLOG_ERROR("Error queuing buffer index {}: {}", i, std::string(strerror(errno)));
+@@ -279,8 +288,10 @@ bool V4L2::UnmapBuffers() {
+   }
+ 
+   for (int i = 0; i < BUFFER_COUNT; ++i) {
+-    if (this->buffers_[i] != MAP_FAILED) {
+-      munmap(this->buffers_[i], this->buf_.length);
++    if (this->buffers_[i] != nullptr && this->buffers_[i] != MAP_FAILED && this->buffer_lengths_[i] > 0) {
++      munmap(this->buffers_[i], this->buffer_lengths_[i]);
++      this->buffers_[i] = nullptr;
++      this->buffer_lengths_[i] = 0;
+     }
+   }
+   return true;
+@@ -358,6 +369,9 @@ void V4L2::GetFramesThread() {
+   int ret = 0;
+   struct v4l2_buffer buf;
+   while (this->isAlive_) {
++    struct pollfd ready = {this->fd_, POLLIN, 0};
++    if (poll(&ready, 1, 100) <= 0) continue;
++    if (!(ready.revents & POLLIN)) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+     memset(&buf, 0, sizeof(buf));
+     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+     buf.memory = V4L2_MEMORY_MMAP;
+@@ -369,7 +383,7 @@ void V4L2::GetFramesThread() {
+         continue;
+       }
+       // SPDLOG_INFO("Frame size: {} bytes, index[{}] fps_: {}", buf.bytesused, buf.index, fps_);
+-      if (this->v4l2_callback_) {
++      if (this->v4l2_callback_ && buf.index < BUFFER_COUNT && this->buffers_[buf.index] != nullptr && this->buffers_[buf.index] != MAP_FAILED && buf.bytesused > 0 && buf.bytesused <= this->buffer_lengths_[buf.index] && !(buf.flags & V4L2_BUF_FLAG_ERROR)) {
+         this->v4l2_callback_(this->buffers_[buf.index], buf.bytesused);
+       }
+ 
+@@ -380,7 +394,6 @@ void V4L2::GetFramesThread() {
+         continue;
+       }
+     }
+-    std::this_thread::sleep_for(std::chrono::milliseconds(1000/fps_));
+   }
+   SPDLOG_INFO("GetFramesThread Over!");
+ }
+@@ -390,6 +403,7 @@ bool V4L2::GetOneFrame(uint8_t* pbuf, int* len) {
+     SPDLOG_ERROR("param error!");
+     return false;
+   }
++  std::lock_guard<std::mutex> lock(this->video_ioctl_mutex_);
+   if (!IsOpen()) {
+     SPDLOG_WARN("camera is not ready!");
+     return false;
+@@ -398,14 +412,14 @@ bool V4L2::GetOneFrame(uint8_t* pbuf, int* len) {
+   memset(&buf, 0, sizeof(buf));
+   buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+   buf.memory = V4L2_MEMORY_MMAP;
+-  std::lock_guard<std::mutex> lock(this->video_ioctl_mutex_);
+   {
+     if (ioctl(this->fd_, VIDIOC_DQBUF, &buf) < 0) {
+       SPDLOG_ERROR("Error dequeuing: {}", std::string(strerror(errno)));
+       return false;
+     }
+-    SPDLOG_INFO("Frame size: {} bytes, index[{}]", buf.bytesused,
++    SPDLOG_DEBUG("Frame size: {} bytes, index[{}]", buf.bytesused,
+                 buf.index);
++    if (buf.index >= BUFFER_COUNT || this->buffers_[buf.index] == nullptr || this->buffers_[buf.index] == MAP_FAILED || buf.bytesused > this->buffer_lengths_[buf.index] || *len <= 0 || buf.bytesused == 0 || buf.bytesused > static_cast<unsigned int>(*len) || (buf.flags & V4L2_BUF_FLAG_ERROR)) { *len = 0; ioctl(this->fd_, VIDIOC_QBUF, &buf); return false; }
+     *len = buf.bytesused;
+     memcpy(pbuf, this->buffers_[buf.index], buf.bytesused);
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+index 5bf25ba..0d5a43c 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+@@ -59,10 +59,12 @@ class V4L2 {
+   int video_hight_;
+   int fps_;
+   unsigned int video_format_;
+-  unsigned char* buffers_[4];
++  unsigned char* buffers_[4]{};
++  size_t buffer_lengths_[4]{};
+   struct v4l2_buffer buf_;
+   std::atomic<bool> isAlive_;
+   V4l2CallBack v4l2_callback_;
++  std::thread capture_thread_;
+   std::mutex video_ioctl_mutex_;  // 视频操作互斥锁
+ };
+ }
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.cpp b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+index bf510d6..89c20e9 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.cpp
++++ b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+@@ -89,11 +89,12 @@ int VideoList::ReadOneFrame(unsigned char *pBuf, int *pLen) {
+ 
+   int err = 0;
+ 
+-  if (pthread_rwlock_tryrdlock(&rwlock) != 0) {
++  if (pthread_rwlock_trywrlock(&rwlock) != 0) {
+     return -1;
+   }
+ 
+   if (nodeHDMIPtr != nodeWdPtr) {
++    if (nodeHDMIPtr->frameError || nodeHDMIPtr->nodeContent.length <= 0 || nodeHDMIPtr->nodeContent.length > SIZE_OF_FRAME || nodeHDMIPtr->nodeContent.length > *pLen) { nodeHDMIPtr = nodeHDMIPtr->next; *pLen = 0; pthread_rwlock_unlock(&rwlock); return -1; }
+     memcpy(pBuf, nodeHDMIPtr->nodeContent.buf, nodeHDMIPtr->nodeContent.length);
+     memcpy(pLen, &nodeHDMIPtr->nodeContent.length, sizeof(int));
+ 
+@@ -128,14 +129,18 @@ int VideoList::AppendWriteNode(unsigned char *pBuf, int length,
+     return -1;
+   }
+ 
+-  if ((nodeWdPtr->nodeContent.length + length) > SIZE_OF_FRAME) {
+-    printf("Current One Frame Video Data[%d]:Out Of Rang[%d]!!!\n",
+-           nodeWdPtr->nodeContent.length + length, SIZE_OF_FRAME);
++  pthread_rwlock_wrlock(&rwlock);
++
++  if (nodeWdPtr->nodeContent.appendPtr < 0 || nodeWdPtr->nodeContent.appendPtr > SIZE_OF_FRAME || length > SIZE_OF_FRAME - nodeWdPtr->nodeContent.appendPtr) {
++    nodeWdPtr->nodeContent.length = 0;
++    nodeWdPtr->nodeContent.appendPtr = 0;
++    nodeWdPtr->frameError = true;
++    pthread_rwlock_unlock(&rwlock);
+     return -1;
+   }
+ 
+-  pthread_rwlock_wrlock(&rwlock);
+ 
++  if (FrameFlag == FRAME_START || (FrameFlag == FRAME_END && nodeWdPtr->nodeContent.appendPtr == 0)) { nodeWdPtr->frameError = false; }
+   if ((FrameFlag == FRAME_START) || (FrameFlag == FRAME_CENTER)) {
+     // 写入数据
+     nodeWdPtr->nodeContent.length += length;
+@@ -152,6 +157,7 @@ int VideoList::AppendWriteNode(unsigned char *pBuf, int length,
+ 
+     // 指向下一个节点，并且将其清零
+     nodeWdPtr = nodeWdPtr->next;
++    if (nodeWdPtr == nodeHDMIPtr) nodeHDMIPtr = nodeHDMIPtr->next;
+     memset(nodeWdPtr->nodeContent.buf, 0, nodeWdPtr->nodeContent.length);
+     nodeWdPtr->nodeContent.length = 0;
+     nodeWdPtr->nodeContent.appendPtr = 0;
+@@ -220,3 +226,9 @@ void VideoList::Reset(void) {
+ 
+   pthread_rwlock_unlock(&rwlock);
+ }
++
++void VideoList::DiscardPendingFrames() {
++  pthread_rwlock_wrlock(&rwlock);
++  nodeHDMIPtr = nodeWdPtr;
++  pthread_rwlock_unlock(&rwlock);
++}
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.h b/elegoo/extras/ai_camera/module/camera/video_list.h
+index 93d9d1f..5ef937d 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.h
++++ b/elegoo/extras/ai_camera/module/camera/video_list.h
+@@ -21,7 +21,7 @@ extern "C" {
+ }
+ 
+ #define LINK_LIST_LENGTH (4)
+-#define SIZE_OF_FRAME (100*1024)
++#define SIZE_OF_FRAME (512*1024)
+ 
+ typedef enum {
+   FRAME_START = 0,  // 数据帧的开始标志
+@@ -53,6 +53,7 @@ class VideoList {
+   int ReadOneFrame(unsigned char *pBuf, int *pLen);
+   void SetNodeErrorFrame(void);
+   void Reset(void);
++  void DiscardPendingFrames();
+ 
+   int Append_write_node(char *pBuf, int length, int timeStamp, int start,
+                         int end);
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.cpp b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+index c4c74ff..0d8e6a1 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.cpp
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+@@ -9,6 +9,7 @@
+  *****************************************************************************/
+ 
+ #include "server_socket.h"
++#include <chrono>
+ #include "ai_camera_pthread.h"
+ #include "spdlog/spdlog.h"
+ 
+@@ -16,22 +17,32 @@ namespace znp {
+ 
+ bool ClientConnection::send(const std::string& message) {
+     SPDLOG_INFO("send: {}", message);
+-    ssize_t bytes_sent = ::send(m_sockfd, message.c_str(), message.size(), 0);
+-    return bytes_sent == static_cast<ssize_t>(message.size());
++    ssize_t bytes_sent = ::send(m_sockfd, message.c_str(), message.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (bytes_sent != static_cast<ssize_t>(message.size())) {
++        ::shutdown(m_sockfd, SHUT_RDWR);
++        return false;
++    }
++    return true;
+ }
+ 
+ bool ClientConnection::receive(std::string& message) {
+     char buffer[MAX_RECEIVE];
+-    ssize_t bytes_received = recv(m_sockfd, buffer, MAX_RECEIVE - 1, 0);
+-    if (bytes_received > 0) {
+-        buffer[bytes_received - 1] = '\0';
+-        message.assign(buffer, bytes_received);
+-        return true;
++    while (true) {
++        auto pos = receive_buffer_.find(char(3));
++        if (pos != std::string::npos) {
++            if (pos > 256 * 1024) return false;
++            message = receive_buffer_.substr(0, pos);
++            receive_buffer_.erase(0, pos + 1);
++            return true;
++        }
++        if (receive_buffer_.size() > 256 * 1024) return false;
++        ssize_t n = recv(m_sockfd, buffer, sizeof(buffer), 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return false;
++        receive_buffer_.append(buffer, static_cast<size_t>(n));
+     }
+-    return false;
+ }
+ 
+-
+ ServerSocket::ServerSocket(const std::string& socket_path, Callback callback) : m_sockfd(-1) {
+     this->callback_ = callback;
+     m_sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+@@ -56,54 +67,75 @@ ServerSocket::ServerSocket(const std::string& socket_path, Callback callback) :
+         throw std::runtime_error("Listen failed");
+     }
+ 
+-    CreateNewThread([this]() { serverLoop0();},  1*1024*1024, "ServerSocket0");
+-    CreateNewThread([this]() { serverLoop1();},  1*1024*1024, "ServerSocket1");
++    try {
++    server_thread0_ = std::thread([this]() { serverLoop0(); });
++    server_thread1_ = std::thread([this]() { serverLoop1(); });
++    } catch (...) {
++        Stop();
++        throw;
++    }
+ }
+ 
+ ServerSocket::~ServerSocket() {
+-    if (m_sockfd != -1) {
+-        close(m_sockfd);
+-        m_sockfd = -1;
+-    }
++    Stop();
++}
+ 
++void ServerSocket::Stop() {
++    if (!running_.exchange(false)) return;
++    if (m_sockfd >= 0) ::shutdown(m_sockfd, SHUT_RDWR);
++    {
++        std::lock_guard<std::mutex> lock(clients_mutex_);
++        if (m0_client_connection) m0_client_connection->disconnect();
++        if (m1_client_connection) m1_client_connection->disconnect();
++    }
++    if (server_thread0_.joinable()) server_thread0_.join();
++    if (server_thread1_.joinable()) server_thread1_.join();
++    if (m_sockfd >= 0) close(m_sockfd);
++    m_sockfd = -1;
+     unlink(m_addr.sun_path);
+ }
+ 
+ void ServerSocket::acceptConnection(std::shared_ptr<ClientConnection> &m_client_connection) {
+     sockaddr_un addr;
+     socklen_t addr_size = sizeof(addr);
+-    sleep(3);
++    if (!running_) return;
+     SPDLOG_DEBUG("Accepting connection ·······················");
+     int new_fd = accept(m_sockfd, (struct sockaddr*)&addr, &addr_size);
+     if (new_fd < 0) {
+         perror("Accept failed");
+-        throw std::runtime_error("Accept failed");
++        if (running_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        return;
+     }
+ 
++    std::lock_guard<std::mutex> lock(clients_mutex_);
++    if (!running_) { close(new_fd); return; }
+     m_client_connection = std::make_shared<ClientConnection>(new_fd);
++    if (camera_ready_) m_client_connection->send(camera_presence_message_);
+ }
+ 
+ bool ServerSocket::sendMsg(const std::string& message) {
+-    if (!m0_client_connection && !m1_client_connection) {
+-        SPDLOG_ERROR("No client_connection!");
+-        return false;
+-    }
+-    
+-    if (m0_client_connection) {
+-        m0_client_connection->send(message);
+-    }
+-    if (m1_client_connection) {
+-        m1_client_connection->send(message);
+-    }
+-    return true;
++    std::lock_guard<std::mutex> lock(clients_mutex_);
++    bool sent = false;
++    if (m0_client_connection) sent = m0_client_connection->send(message) || sent;
++    if (m1_client_connection) sent = m1_client_connection->send(message) || sent;
++    return sent;
++}
++
++void ServerSocket::setCameraPresence(bool ready, const std::string& message) {
++    std::lock_guard<std::mutex> lock(clients_mutex_);
++    if (camera_ready_ == ready) return;
++    camera_ready_ = ready;
++    camera_presence_message_ = ready ? message : std::string();
++    if (m0_client_connection) m0_client_connection->send(message);
++    if (m1_client_connection) m1_client_connection->send(message);
+ }
+ 
+ void ServerSocket::serverLoop0() {
+-    while(true) {
++    while(running_) {
+         acceptConnection(m0_client_connection);
+         SPDLOG_INFO("client0 connection!");
+         if (m0_client_connection) {
+-            while (true) {
++            while (running_) {
+                 std::string message;
+                 if (m0_client_connection->receive(message)) {
+                     SPDLOG_INFO("received client0 message: {}", message);
+@@ -113,17 +145,18 @@ void ServerSocket::serverLoop0() {
+                     break;
+                 }
+             }
++            std::lock_guard<std::mutex> lock(clients_mutex_);
+             m0_client_connection.reset();
+         }
+     }
+ }
+ 
+ void ServerSocket::serverLoop1() {
+-    while(true) {
++    while(running_) {
+         acceptConnection(m1_client_connection);
+         SPDLOG_INFO("client1 connection!");
+         if (m1_client_connection) {
+-            while (true) {
++            while (running_) {
+                 std::string message;
+                 if (m1_client_connection->receive(message)) {
+                     SPDLOG_INFO("received client1 message: {}", message);
+@@ -133,6 +166,7 @@ void ServerSocket::serverLoop1() {
+                     break;
+                 }
+             }
++            std::lock_guard<std::mutex> lock(clients_mutex_);
+             m1_client_connection.reset();
+         }
+     }
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.h b/elegoo/extras/ai_camera/module/comm/server_socket.h
+index b055372..d6e1299 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.h
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.h
+@@ -10,6 +10,9 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <thread>
++#include <atomic>
++#include <functional>
+ #include <iostream>
+ #include <memory>
+ #include <cstring>  // For memset
+@@ -26,12 +29,14 @@ class ClientConnection {
+ public:
+     ClientConnection(int sockfd) : m_sockfd(sockfd) {}
+     ~ClientConnection() { close(m_sockfd); }
++    void disconnect() { ::shutdown(m_sockfd, SHUT_RDWR); }
+ 
+     bool send(const std::string& message);
+     bool receive(std::string& message);
+ 
+ private:
+     int m_sockfd;
++    std::string receive_buffer_;
+     static const int MAX_RECEIVE = 4096; // Buffer size for receiving data
+ };
+ 
+@@ -40,15 +45,23 @@ class ServerSocket {
+ public:
+     ServerSocket(const std::string& socket_path, Callback callback);
+     ~ServerSocket();
++    void Stop();
+     
+     void acceptConnection(std::shared_ptr<ClientConnection> &m_client_connection);
+     bool sendMsg(const std::string& message);
++    void setCameraPresence(bool ready, const std::string& message);
+     void serverLoop0();
+     void serverLoop1();
+ 
+ private:
+     int m_sockfd;
+     std::mutex comm_mutex_;
++    std::mutex clients_mutex_;
++    std::atomic<bool> running_{true};
++    std::thread server_thread0_;
++    std::thread server_thread1_;
++    bool camera_ready_{false};
++    std::string camera_presence_message_;
+     sockaddr_un m_addr;
+     Callback callback_; // 数据处理回调函数
+     std::shared_ptr<ClientConnection> m0_client_connection;  // 与客户端0通信
+diff --git a/elegoo/extras/ai_camera/module/control.cpp b/elegoo/extras/ai_camera/module/control.cpp
+index b02972d..24b7764 100644
+--- a/elegoo/extras/ai_camera/module/control.cpp
++++ b/elegoo/extras/ai_camera/module/control.cpp
+@@ -9,6 +9,9 @@
+  *****************************************************************************/
+ 
+ #include "control.h"
++#include <csignal>
++
++extern volatile std::sig_atomic_t shutdown_requested;
+ #include "execption/camera_execption.h"
+ #include "spdlog/spdlog.h"
+ #include "comm_protocol.h"
+@@ -27,6 +30,7 @@ Control::Control(std::string socket_path) {
+ }
+ 
+ Control::~Control() {
++  if (server_socket_) server_socket_->Stop();
+   if (timer_loop_) {
+     this->timer_loop_->stop();
+   }
+@@ -34,7 +38,11 @@ Control::~Control() {
+ }
+ 
+ void Control::Start() {
+-  isCameraDevice = true;
++  std::lock_guard<std::mutex> lock(camera_mutex_);
++  if (isCameraDevice) return;
++  const auto now = std::chrono::steady_clock::now();
++  if (now < next_camera_retry_) return;
++  next_camera_retry_ = now + std::chrono::seconds(5);
+ 
+   ai_camera_ = std::make_shared<znp::AICamera<znp::UvcCamera>>(timer_loop_.get());
+ 
+@@ -53,12 +61,28 @@ void Control::Start() {
+     }
+   );
+ 
+-  if (ai_camera_) ai_camera_->Start();
++  if (ai_camera_) {
++    ai_camera_->Start();
++    if (ai_camera_->IsReady()) {
++      isCameraDevice = true;
++      json response;
++      MessageCameraInsert(response);
++      server_socket_->setCameraPresence(true, MessageParseString(response));
++    } else {
++      camera_handler_ = nullptr;
++      ai_camera_.reset();
++      SPDLOG_WARN("Camera initialization failed; retry in 5 seconds");
++    }
++  }
+ }
+ 
+ void Control::Stop() {
++  std::lock_guard<std::mutex> lock(camera_mutex_);
+   if (ai_camera_) {
+     isCameraDevice = false;
++    json response;
++    MessageCameraPullOut(response);
++    server_socket_->setCameraPresence(false, MessageParseString(response));
+     ai_camera_.reset();
+     this->camera_handler_ = nullptr;
+     SPDLOG_INFO("Control Stop ai_camera" );
+@@ -73,28 +97,19 @@ void Control::Loop() {
+ }
+ 
+ void Control::CameraStatusMonitor() {
++  if (shutdown_requested) {
++    timer_loop_->stop();
++    return;
++  }
+   bool status = CommonTools::isFileExists("/dev/video0");
+-  if (status!= isCameraDevice) {
+-    if (status) {
+-      Start();
+-      SPDLOG_WARN("Camera device insertion!");
+-      json jsonResponse;
+-      MessageCameraInsert(jsonResponse);
+-      std::string jsonString = MessageParseString(jsonResponse);
+-      this->server_socket_->sendMsg(jsonString);
+-    }
+-    else {
+-      Stop();
+-      SPDLOG_WARN("Camera device pull out!");
+-      json jsonResponse;
+-      MessageCameraPullOut(jsonResponse);
+-      std::string jsonString = MessageParseString(jsonResponse);
+-      this->server_socket_->sendMsg(jsonString);
+-    }
++  if (status != isCameraDevice) {
++    if (status) Start();
++    else Stop();
+   }
+ }
+ 
+ void Control::MessageCmdParse(json &jsonRequest, json &jsonResponse) {
++  std::lock_guard<std::mutex> lock(camera_mutex_);
+   if (!ai_camera_) {
+     SPDLOG_ERROR("No AiCamera!");
+     MessageCameraNotFound(jsonResponse);
+diff --git a/elegoo/extras/ai_camera/module/control.h b/elegoo/extras/ai_camera/module/control.h
+index 0a1aca3..2c435e9 100644
+--- a/elegoo/extras/ai_camera/module/control.h
++++ b/elegoo/extras/ai_camera/module/control.h
+@@ -11,6 +11,8 @@
+ #pragma once
+ 
+ #include <iostream>
++#include <mutex>
++#include <chrono>
+ 
+ #include "camera_base.h"
+ // #include "communicator.h"
+@@ -41,7 +43,9 @@ using Handler = std::function<void(json&, json&)>;
+   // void MessageReceivedHandle(json &jsonResponse, std::string &request_type, json &params);
+ 
+  private:
+-  std::atomic<bool> isCameraDevice{true};    // 摄像头设备文件是否存在 true: 存在; false: 不存在
++  std::mutex camera_mutex_;
++  std::chrono::steady_clock::time_point next_camera_retry_{};
++ std::atomic<bool> isCameraDevice{false};    // 摄像头设备文件是否存在 true: 存在; false: 不存在
+   std::string socket_path_;
+   Handler camera_handler_;  // 摄像头处理外部命令回调函数指针
+   std::shared_ptr<CameraBase> ai_camera_;
+diff --git a/elegoo/extras/ai_camera/module/util/time_lapse_control.cpp b/elegoo/extras/ai_camera/module/util/time_lapse_control.cpp
+index 0d470ad..3e7e785 100644
+--- a/elegoo/extras/ai_camera/module/util/time_lapse_control.cpp
++++ b/elegoo/extras/ai_camera/module/util/time_lapse_control.cpp
+@@ -26,7 +26,7 @@ TimeLapseVideo::~TimeLapseVideo() {
+ }
+ 
+ bool TimeLapseVideo::Start(const std::string& file_name, int width, int height, int fps, int total_frame) {
+-    ClearPicture(picture_dir_);
++    // Preserve previous timelapse images for recovery.
+     this->filename_ = addTimestampToFilename(file_name);;
+     this->width_ = width;
+     this->height_ = height;
+@@ -73,13 +73,20 @@ bool TimeLapseVideo::Capture(int index, unsigned char* data,int data_size) {
+         return false;
+     }
+ 
+-    char buff[5];
++    char buff[16];
+     std::snprintf(buff, sizeof(buff), "%04d", index);
+     std::string pic_path = pic_dirname_temp_ + "/" + std::string(buff) + ".jpeg";
+     SPDLOG_INFO(pic_path);
+ 
+-    this->frame_count_ = index;
+     SavePicture(pic_path, data, data_size);
++    this->frame_count_ = index;
++    return true;
++}
++
++bool TimeLapseVideo::CaptureFinal(unsigned char* data, int data_size) {
++    if (!is_working_ || !data || data_size <= 0 || frame_count_ < total_frames_) return false;
++    SavePicture(pic_dirname_temp_ + "/final.jpeg", data, data_size);
++    video_duration_ = frame_count_ / fps_ + 3;
+     return true;
+ }
+ 
+@@ -193,34 +200,28 @@ bool TimeLapseVideo::Close(void) {
+     }
+     this->is_working_ = false;
+     if (this->frame_count_ >= this->total_frames_) {
+-        Mv(pic_dirname_temp_, pic_dirname_);
++        if (std::rename(pic_dirname_temp_.c_str(), pic_dirname_.c_str()) != 0) {
++            SPDLOG_ERROR("Timelapse directory rename failed");
++            return false;
++        }
+         return true;
+     }
+     else {
+-        DeleteFilesInDirectory(pic_dirname_temp_);
++        SPDLOG_WARN("Incomplete timelapse preserved: {}", pic_dirname_temp_);
+         return false;
+     }
+ }
+ 
+-void TimeLapseVideo::SavePicture(const std::string& file_path, unsigned char* data,int data_size) {
+-  if ((!data) || (data_size <= 0)) {
+-    SPDLOG_ERROR("error param");
+-    return;
+-  }
+-
+-  FILE *fp = fopen(file_path.c_str(), "w+");
+-  if (fp == NULL) {
+-    SPDLOG_ERROR("fopen failed:{}", file_path.c_str());
+-    return ;
+-  } 
+-  int ret = 0;
+-  int writed_size = 0;
+-  while (writed_size < data_size)
+-  {
+-    ret = fwrite(data+writed_size, 1024, 1, fp);
+-    writed_size += 1024;
+-  }
+-  fclose(fp);
++void TimeLapseVideo::SavePicture(const std::string& file_path, unsigned char* data, int data_size) {
++    if (!data || data_size <= 0) throw std::runtime_error("Invalid JPEG data");
++    FILE* fp = fopen(file_path.c_str(), "wb");
++    if (!fp) throw std::runtime_error("Cannot open JPEG file");
++    size_t written = fwrite(data, 1, data_size, fp);
++    int result = fclose(fp);
++    if (written != static_cast<size_t>(data_size) || result != 0) {
++        std::remove(file_path.c_str());
++        throw std::runtime_error("JPEG write failed");
++    }
+ }
+ 
+ void TimeLapseVideo::DeleteFilesInDirectory(const std::string& dir_path) {
+diff --git a/elegoo/extras/ai_camera/module/util/time_lapse_control.h b/elegoo/extras/ai_camera/module/util/time_lapse_control.h
+index 68943b3..d88fa65 100644
+--- a/elegoo/extras/ai_camera/module/util/time_lapse_control.h
++++ b/elegoo/extras/ai_camera/module/util/time_lapse_control.h
+@@ -39,6 +39,8 @@ public:
+     bool Start(const std::string& file_name, int width, int height, int fps, int total_frame);
+     bool Continue(const std::string& file_name, int width, int height, int fps, int total_frame);
+     bool Capture(int index, unsigned char* data,int data_size);
++    bool CaptureFinal(unsigned char* data, int data_size);
++    bool IsComplete() const { return is_working_ && total_frames_ > 0 && frame_count_ >= total_frames_; }
+     bool Close(void);
+     void ClearPicture(const std::string& pic_dir);
+     bool Composite(const std::string& video_name, int width, int height, int fps);
+diff --git a/elegoo/extras/ai_camera/module/util/video_encoder.cpp b/elegoo/extras/ai_camera/module/util/video_encoder.cpp
+index bf6f514..171770d 100644
+--- a/elegoo/extras/ai_camera/module/util/video_encoder.cpp
++++ b/elegoo/extras/ai_camera/module/util/video_encoder.cpp
+@@ -1,3 +1,5 @@
++#include <fstream>
++#include <unistd.h>
+ /***************************************************************************** 
+  * @Author       : Jack
+  * @Date         : 2025-08-28 11:58:55
+@@ -31,6 +33,17 @@ extern "C" {
+ #define STB_IMAGE_IMPLEMENTATION
+ #include "stb_image.h"
+ 
++static bool memory_available_kb(long minimum) {
++    std::ifstream meminfo("/proc/meminfo");
++    std::string key;
++    long value;
++    std::string unit;
++    while (meminfo >> key >> value >> unit) {
++        if (key == "MemAvailable:") return value >= minimum;
++    }
++    return false;
++}
++
+ ImageToVideoEncoder::ImageToVideoEncoder()
+     : ptrs_(new FFPointers()), running_(true), frame_count_(0) {
+     avformat_network_init();
+@@ -57,6 +70,10 @@ bool ImageToVideoEncoder::encode_from_directory(
+     int height,
+     int fps
+ ) {
++    if (!memory_available_kb(40960)) {
++        std::cerr << "Insufficient RAM to start timelapse encoding\n";
++        return false;
++    }
+     output_file_ = video_path;
+     temp_output_file_ = video_path + ".temp";
+     width_ = width;
+@@ -70,6 +87,10 @@ bool ImageToVideoEncoder::encode_from_directory(
+         return false;
+     }
+ 
++    const std::string final_image = pic_dir_path + "/final.jpeg";
++    if (access(final_image.c_str(), R_OK) == 0) {
++        images.insert(images.end(), fps_ * 3, final_image);
++    }
+     total_frames_ = images.size();
+ 
+     const char* format_name = "mp4";
+@@ -95,6 +116,8 @@ bool ImageToVideoEncoder::encode_from_directory(
+     ptrs_->stream->time_base = {1, fps_};
+ 
+     ptrs_->codec_ctx = avcodec_alloc_context3(ptrs_->codec);
++    if (!ptrs_->codec_ctx) return false;
++    ptrs_->codec_ctx->thread_count = 1;
+ #if 0
+     ptrs_->codec_ctx->width = width_;
+     ptrs_->codec_ctx->height = height_;
+@@ -111,16 +134,18 @@ bool ImageToVideoEncoder::encode_from_directory(
+     ptrs_->codec_ctx->height = height_;
+     ptrs_->codec_ctx->time_base = {1, fps_};
+     ptrs_->codec_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+-    ptrs_->codec_ctx->bit_rate = 2000000;
++    ptrs_->codec_ctx->bit_rate = 4000000;
+     ptrs_->codec_ctx->gop_size = 30;
+-    ptrs_->codec_ctx->max_b_frames = 3;
++    ptrs_->codec_ctx->max_b_frames = 0;
++    ptrs_->codec_ctx->refs = 1;
++    av_opt_set(ptrs_->codec_ctx->priv_data, "x264-params", "rc-lookahead=0:sync-lookahead=0:ref=1", 0);
+ 
+     av_opt_set(ptrs_->codec_ctx->priv_data, "preset", "ultrafast", 0);
+-    av_opt_set(ptrs_->codec_ctx->priv_data, "tune", "stillimage", 0);
++    av_opt_set(ptrs_->codec_ctx->priv_data, "tune", "zerolatency", 0);
+     av_opt_set(ptrs_->codec_ctx->priv_data, "profile", "baseline", 0);
+-    av_opt_set(ptrs_->codec_ctx->priv_data, "level", "3.0", 0);
++    av_opt_set(ptrs_->codec_ctx->priv_data, "level", "3.1", 0);
+     av_opt_set(ptrs_->codec_ctx->priv_data, "speed", "10", 0);
+-    av_opt_set(ptrs_->codec_ctx->priv_data, "keyint_min", "60", 0);
++    av_opt_set(ptrs_->codec_ctx->priv_data, "keyint_min", "30", 0);
+     av_opt_set(ptrs_->codec_ctx->priv_data, "sc_threshold", "0", 0);
+ #endif
+ 
+@@ -145,21 +170,37 @@ bool ImageToVideoEncoder::encode_from_directory(
+     }
+ 
+     ptrs_->frame = av_frame_alloc();
++    if (!ptrs_->frame) return false;
+     ptrs_->frame->width = width_;
+     ptrs_->frame->height = height_;
+     ptrs_->frame->format = AV_PIX_FMT_YUV420P;
+-    av_frame_get_buffer(ptrs_->frame, 32);
++    if (av_frame_get_buffer(ptrs_->frame, 32) < 0) return false;
+ 
+     ptrs_->sws_ctx = sws_getContext(
+         width_, height_, AV_PIX_FMT_RGB24,
+         width_, height_, AV_PIX_FMT_YUV420P,
+         SWS_BICUBIC, nullptr, nullptr, nullptr);
+ 
++    if (!ptrs_->sws_ctx) return false;
+     ptrs_->pkt = av_packet_alloc();
++    if (!ptrs_->pkt) return false;
+ 
+     for (int i = 0; i < total_frames_ && running_; ++i) {
+-        if (!load_and_encode_frame(images[i])) {
+-            break;
++        if (!memory_available_kb(20480)) {
++            std::cerr << "Low RAM: timelapse encoding aborted\n";
++            std::remove(temp_output_file_.c_str());
++            return false;
++        }
++        bool encoded;
++        if (i > 0 && images[i] == final_image && images[i - 1] == final_image) {
++            ptrs_->frame->pts = frame_count_;
++            encoded = encode_frame(ptrs_->frame);
++        } else {
++            encoded = load_and_encode_frame(images[i]);
++        }
++        if (!encoded) {
++            std::remove(temp_output_file_.c_str());
++            return false;
+         }
+ 
+         frame_count_++;
+@@ -179,8 +220,16 @@ bool ImageToVideoEncoder::encode_from_directory(
+         printf("\nEncoding completed.\n");
+     }
+ 
+-    encode_frame(nullptr);
+-    av_write_trailer(ptrs_->fmt_ctx);
++    if (!encode_frame(nullptr) || av_write_trailer(ptrs_->fmt_ctx) < 0) {
++        std::cerr << "MP4 finalization failed\n";
++        std::remove(temp_output_file_.c_str());
++        return false;
++    }
++    if (ptrs_->fmt_ctx->pb && avio_closep(&ptrs_->fmt_ctx->pb) < 0) {
++        std::cerr << "MP4 output close failed\n";
++        std::remove(temp_output_file_.c_str());
++        return false;
++    }
+ 
+     if (std::rename(temp_output_file_.c_str(), output_file_.c_str()) != 0) {
+         std::cerr << "Failed to rename temp file to final file.\n";
+@@ -202,6 +251,7 @@ std::vector<std::string> ImageToVideoEncoder::collect_sorted_images(const std::s
+     struct dirent* entry;
+     while ((entry = readdir(dir)) != nullptr) {
+         std::string name = entry->d_name;
++        if (name == "final.jpeg") continue;
+         if (name.size() >= 5 && (name.substr(name.size()-4) == ".jpg" || name.substr(name.size()-5) == ".jpeg")) {
+             files.push_back(dir_path + "/" + name);
+         }
+@@ -216,7 +266,7 @@ std::vector<std::string> ImageToVideoEncoder::collect_sorted_images(const std::s
+ }
+ 
+ int ImageToVideoEncoder::extract_number_from_filename(const std::string& filename) {
+-    std::string base = filename;
++    std::string base = filename.substr(filename.find_last_of("/") + 1);
+     size_t dot_pos = base.rfind('.');
+     if (dot_pos != std::string::npos) base = base.substr(0, dot_pos);
+     size_t num_start = base.find_first_of("0123456789");
+@@ -239,24 +289,17 @@ bool ImageToVideoEncoder::load_and_encode_frame(const std::string& filename) {
+         return false;
+     }
+ 
+-    AVFrame* rgb_frame = av_frame_alloc();
+-    rgb_frame->width = width_;
+-    rgb_frame->height = height_;
+-    rgb_frame->format = AV_PIX_FMT_RGB24;
+-    av_frame_get_buffer(rgb_frame, 32);
+-
+-    int stride = width_ * 3;
+-    for (int y = 0; y < height_; ++y) {
+-        memcpy(rgb_frame->data[0] + y * rgb_frame->linesize[0],
+-               rgb_data + y * stride, stride);
++    const uint8_t* src_data[4] = {rgb_data, nullptr, nullptr, nullptr};
++    int src_stride[4] = {width_ * 3, 0, 0, 0};
++    if (av_frame_make_writable(ptrs_->frame) < 0) {
++        stbi_image_free(rgb_data);
++        return false;
++    }
++    int scaled = sws_scale(ptrs_->sws_ctx, src_data, src_stride, 0, height_, ptrs_->frame->data, ptrs_->frame->linesize);
++    if (scaled != height_) {
++        stbi_image_free(rgb_data);
++        return false;
+     }
+-
+-    sws_scale(ptrs_->sws_ctx,
+-              (const uint8_t* const*)rgb_frame->data,
+-              rgb_frame->linesize, 0, height_,
+-              ptrs_->frame->data, ptrs_->frame->linesize);
+-
+-    av_frame_free(&rgb_frame);
+     stbi_image_free(rgb_data);
+ 
+     ptrs_->frame->pts = frame_count_;
+@@ -271,7 +314,8 @@ bool ImageToVideoEncoder::encode_frame(void* frame) {
+         return false;
+     }
+ 
+-    while (avcodec_receive_packet(ptrs_->codec_ctx, ptrs_->pkt) == 0) {
++    int ret;
++    while ((ret = avcodec_receive_packet(ptrs_->codec_ctx, ptrs_->pkt)) == 0) {
+         ptrs_->pkt->stream_index = ptrs_->stream->index;
+         av_packet_rescale_ts(ptrs_->pkt, ptrs_->codec_ctx->time_base, ptrs_->stream->time_base);
+         if (av_interleaved_write_frame(ptrs_->fmt_ctx, ptrs_->pkt) < 0) {
+@@ -279,6 +323,7 @@ bool ImageToVideoEncoder::encode_frame(void* frame) {
+         }
+         av_packet_unref(ptrs_->pkt);
+     }
++    if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) return false;
+     return true;
+ }
+ 
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
+index cebd18c..4c013a7 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
+@@ -411,10 +411,12 @@ void RtcStreamer::videoSendThread() {
+     // 设置不变的视频参数
+     video_info.data_type = VIDEO_DATA_TYPE_H264;
+     video_info.stream_type = VIDEO_STREAM_HIGH;
+-    video_info.frame_rate = 25;
++    video_info.frame_rate = video_frame_rate_;
+     video_info.rotation = VIDEO_ORIENTATION_0;
+ 
+     
++    unsigned int failed_reads = 0;
++    auto last_error_log = std::chrono::steady_clock::now();
+     while (!stopRequested_) {
+         if (state_ == State::PAUSE) {
+           std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+@@ -423,8 +425,15 @@ void RtcStreamer::videoSendThread() {
+         auto frame_start_time = std::chrono::steady_clock::now();
+         
+         // 获取H264帧数据
++        frame_length = 1024 * 1024;
+         if (!frameCallback_(frame_buffer, &frame_length)) {
+-            std::cerr << "Failed to get frame data" << std::endl;
++            ++failed_reads;
++            const auto now = std::chrono::steady_clock::now();
++            if (now - last_error_log >= std::chrono::seconds(5)) {
++                std::cerr << "H264 frame acquisition failures: " << failed_reads << std::endl;
++                failed_reads = 0;
++                last_error_log = now;
++            }
+             std::this_thread::sleep_for(std::chrono::milliseconds(20));
+             continue;
+         }
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+index eb0dcdb..5304ecc 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+@@ -30,10 +30,10 @@
+ #define DEFAULT_SEND_VIDEO_BASENAME "send_video"
+ #define DEFAULT_RECV_AUDIO_BASENAME "recv_audio"
+ #define DEFAULT_RECV_VIDEO_BASENAME "recv_video"
+-#define DEFAULT_SEND_VIDEO_FRAME_RATE (20)
++#define DEFAULT_SEND_VIDEO_FRAME_RATE (30)
+ #define DEFAULT_BANDWIDTH_ESTIMATE_MIN_BITRATE (10 * 1000)
+-#define DEFAULT_BANDWIDTH_ESTIMATE_MAX_BITRATE (1000* 1000)
+-#define DEFAULT_BANDWIDTH_ESTIMATE_START_BITRATE (500000)
++#define DEFAULT_BANDWIDTH_ESTIMATE_MAX_BITRATE (4000 * 1000)
++#define DEFAULT_BANDWIDTH_ESTIMATE_START_BITRATE (2000000)
+ #define DEFAULT_SEND_AUDIO_FRAME_PERIOD_MS (20)
+ #define DEFAULT_PCM_SAMPLE_RATE (16000)
+ #define DEFAULT_PCM_CHANNEL_NUM (1)
+@@ -97,9 +97,9 @@ private:
+     agora_rtc_event_handler_t event_handler{0};
+ 
+     // 视频参数
+-    const int video_frame_rate_ = 20; // fps
+-    const int video_width_ = 640;    // 视频宽度
+-    const int video_height_ = 360;    // 视频高度
++    const int video_frame_rate_ = 30; // fps
++    const int video_width_ = 1280;    // 视频宽度
++    const int video_height_ = 720;    // 视频高度
+ };
+ 
+ #endif 
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
+index fae5544..e7a22bc 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
+@@ -103,6 +103,7 @@ void RtspStreamer::VideoStreamerThread() {
+   xop::AVFrame videoFrame = {0};
+   SPDLOG_INFO("sessionId_ : {} videoFrame init: size {}, timestamp {}", sessionId_, frame_len_, videoFrame.timestamp);
+   while (this->is_push_frame_alive_ && this->is_rtsp_server_alive_) {
++    frame_len_ = RTSP_FRAME_MAX_SIZE;
+     if (!this->get_frame_callback_(frame_buf_, &frame_len_)) {
+       xop::Timer::sleep(20);
+       continue;
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
+index 7be068c..3bb7675 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
+@@ -23,7 +23,7 @@
+ 
+ namespace znp {
+ 
+-#define RTSP_FRAME_MAX_SIZE (300*1024)
++#define RTSP_FRAME_MAX_SIZE (512*1024)
+ #define RTSP_PORT 554
+ class RtspStreamer {
+   using GetFarmeCallBack = std::function<bool(unsigned char *, int *)>;
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+index 5ec0eb3..9a71602 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+@@ -27,28 +27,42 @@ VideoStreamer::~VideoStreamer() {
+ }
+ 
+ void VideoStreamer::start() {
+-    running_ = true;
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    if (running_) return;
++    stop_locked();
++    start_locked();
++}
+ 
+-    CreateNewThread([this]() { run_server();},  1*1024*1024, "VideoStreamServerLoop");
+-    CreateNewThread([this]() { capture_loop();},  1*1024*1024, "VideoStreamCaptureLoop");
++void VideoStreamer::start_locked() {
++    running_ = true;
++    try {
++        server_thread_ = std::thread([this]() { run_server(); });
++        capture_thread_ = std::thread([this]() { capture_loop(); });
++    } catch (...) {
++        stop_locked();
++        throw;
++    }
+ }
+ 
+ void VideoStreamer::stop() {
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    stop_locked();
++}
++
++void VideoStreamer::stop_locked() {
++    { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++    frame_cv_.notify_all();
++    if (server_thread_.joinable()) server_thread_.join();
+     remove_all_client();
+-    if (running_) {
+-        running_ = false;
+-    }
+-    usleep(100*1000);
+-    if (server_fd != -1) {
+-        close(server_fd);
+-        server_fd = -1;
+-    }
++    if (capture_thread_.joinable()) capture_thread_.join();
++    std::unique_lock<std::mutex> lock(clients_mutex_);
++    clients_cv_.wait(lock, [this]() { return active_clients_.empty(); });
+ }
+ 
+ void VideoStreamer::restart() {
+-    stop();
+-    usleep(1*1000*1000);
+-    start();
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    stop_locked();
++    start_locked();
+ }
+ 
+ bool VideoStreamer::isAlive() {
+@@ -56,14 +70,17 @@ bool VideoStreamer::isAlive() {
+ }
+ 
+ int VideoStreamer::getClientNums() {
++    std::lock_guard<std::mutex> lock(clients_mutex_);
+     return active_clients_.size();
+ }
+ 
+ void VideoStreamer::run_server() {
+-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
++    server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+     if (server_fd < 0) {
+         SPDLOG_ERROR("Failed to create socket\n");
+         server_fd = -1;
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -80,11 +97,12 @@ void VideoStreamer::run_server() {
+         perror("setsockopt(SO_REUSEPORT) failed");
+     }
+ 
+-    if (bind(server_fd, (sockaddr*)&address, sizeof(address)) < 0) {
++    if (::bind(server_fd.load(), (sockaddr*)&address, sizeof(address)) < 0) {
+         perror("Bind failed\n");
+         close(server_fd);
+         server_fd = -1;
+-        stop();
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -92,7 +110,8 @@ void VideoStreamer::run_server() {
+         SPDLOG_ERROR("Listen failed\n");
+         close(server_fd);
+         server_fd = -1;
+-        stop();
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -104,10 +123,10 @@ void VideoStreamer::run_server() {
+         int client_fd = accept(server_fd, (sockaddr*)&client_addr, &addr_len);
+         if (client_fd < 0) {
+             if (!running_) break;
++            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+             SPDLOG_ERROR("Accept failed\n");
+             continue;
+         }
+-        SPDLOG_INFO("New client connectting!!! active_clients_.size(): {} fd: {} ", active_clients_.size(), client_fd );
+         {
+             std::lock_guard<std::mutex> lock(clients_mutex_);
+             if (active_clients_.size() >= MAX_CLIENTS) {
+@@ -117,16 +136,26 @@ void VideoStreamer::run_server() {
+             }
+             active_clients_.push_back(client_fd);
+         }
+-        SPDLOG_INFO("active_clients_ nums:  {} ", active_clients_.size() );
+-        std::thread(&VideoStreamer::handle_client, this, client_fd).detach();
++        try {
++            std::thread([this, client_fd]() {
++                try { handle_client(client_fd); }
++                catch (...) { remove_client(client_fd); }
++            }).detach();
++        } catch (...) {
++            remove_client(client_fd);
++        }
+     }
+     SPDLOG_INFO("close(server_fd) ");
++    close(server_fd.exchange(-1));
+ }
+ 
+ void VideoStreamer::handle_client(int client_fd) {
+-    static int retry_times = 0;
++    struct timeval timeout = {3, 0};
++    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    int retry_times = 0;
+     char buffer[4096];
+-    ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer));
++    ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer) - 1);
+     if (bytes_read > 0) {
+         buffer[bytes_read] = '\0';
+         std::string request(buffer);
+@@ -140,8 +169,7 @@ void VideoStreamer::handle_client(int client_fd) {
+                 "Access-Control-Allow-Headers: Content-Type\r\n"
+                 "Content-Length: 0\r\n"
+                 "\r\n";
+-            send(client_fd, preflight_response, strlen(preflight_response), 0);
+-            close(client_fd);
++            send(client_fd, preflight_response, strlen(preflight_response), MSG_NOSIGNAL);
+             remove_client(client_fd);
+             return;
+         }
+@@ -151,32 +179,31 @@ void VideoStreamer::handle_client(int client_fd) {
+             "Content-Type: multipart/x-mixed-replace; boundary=--frame_boundary\r\n"
+             "Connection: keep-alive\r\n"
+             "\r\n";
+-        if (send(client_fd, response, strlen(response), 0) < 0) {
++        if (send(client_fd, response, strlen(response), MSG_NOSIGNAL) < 0) {
+             SPDLOG_ERROR("Failed to send header\n");
+-            close(client_fd);
+             remove_client(client_fd);
+             return;
+         }
+     }
+     else {
+-        close(client_fd);
+         remove_client(client_fd);
+         return;
+     }
+     const std::string boundary = "\r\n--frame_boundary\r\nContent-Type: image/jpeg\r\nContent-Length: ";
+     std::vector<unsigned char> local_buffer(FRAME_BUFFER_SIZE);
++    uint64_t last_sequence = 0;
+ 
+     while (running_) {
+         try {
+             std::unique_lock<std::mutex> lock(frame_mutex_);
+-            frame_cv_.wait(lock, [this] { return !running_ || has_new_frame_; });
++            frame_cv_.wait(lock, [this, &last_sequence] { return !running_ || frame_sequence_ != last_sequence; });
+             if (!running_) break;
+ 
+             // Copy frame data to local buffer
+             int size = frame_size_;
+             if (size > 0 && size <= FRAME_BUFFER_SIZE) {
+                 memcpy(local_buffer.data(), frame_buffer_, size);
+-                has_new_frame_ = false;
++                last_sequence = frame_sequence_;
+                 lock.unlock();
+             } else {
+                 lock.unlock();
+@@ -187,7 +214,7 @@ void VideoStreamer::handle_client(int client_fd) {
+             // Build and send frame header
+             char header[256];
+             snprintf(header, sizeof(header), "%s%d\r\n\r\n", boundary.c_str(), size);
+-            if (send(client_fd, header, strlen(header), 0) < 0) {
++            if (send(client_fd, header, strlen(header), MSG_NOSIGNAL) < 0) {
+                 int error_code = errno;
+                 SPDLOG_ERROR("Failed to send header: {} (Error code: {})", strerror(error_code), error_code);
+                 retry_times++;
+@@ -201,8 +228,8 @@ void VideoStreamer::handle_client(int client_fd) {
+             // Send frame data with loop for reliability
+             ssize_t total_sent = 0;
+             while (total_sent < size) {
+-                ssize_t sent = send(client_fd, local_buffer.data() + total_sent, size - total_sent, 0);
+-                if (sent < 0) {
++                ssize_t sent = send(client_fd, local_buffer.data() + total_sent, size - total_sent, MSG_NOSIGNAL);
++                if (sent <= 0) {
+                     int error_code = errno;
+                     SPDLOG_ERROR("Failed to send header: {} (Error code: {})", strerror(error_code), error_code);
+                     break;
+@@ -220,20 +247,21 @@ void VideoStreamer::handle_client(int client_fd) {
+         }
+     }
+ 
+-    close(client_fd);
+     remove_client(client_fd);
+ }
+ 
+ void VideoStreamer::capture_loop() {
++    std::vector<unsigned char> capture_buffer(FRAME_BUFFER_SIZE);
+     const std::chrono::milliseconds frame_interval(1000 / FPS);  // ~66.67ms
+     while (running_) {
+-        int size = 0;
+-        if (get_frame_callback_(frame_buffer_, &size)) {
++        int size = FRAME_BUFFER_SIZE;
++        if (get_frame_callback_(capture_buffer.data(), &size)) {
+             if (size > 0 && size <= FRAME_BUFFER_SIZE) {
+                 {
+                     std::lock_guard<std::mutex> lock(frame_mutex_);
++                    memcpy(frame_buffer_, capture_buffer.data(), size);
+                     frame_size_ = size;
+-                    has_new_frame_ = true;
++                    ++frame_sequence_;
+                 }
+                 frame_cv_.notify_all();
+             } else {
+@@ -251,20 +279,19 @@ void VideoStreamer::remove_client(int client_fd) {
+     std::lock_guard<std::mutex> lock(clients_mutex_);
+     for (auto it = active_clients_.begin(); it != active_clients_.end(); ++it) {
+         if (*it == client_fd) {
++            close(client_fd);
+             active_clients_.erase(it);
+             break;
+         }
+     }
+-    SPDLOG_INFO( "active_clients_ nums: {}", active_clients_.size());
++    clients_cv_.notify_all();
+ }
+ 
+ void VideoStreamer::remove_all_client() {
+     std::lock_guard<std::mutex> lock(clients_mutex_);
+-    for (auto it = active_clients_.begin(); it != active_clients_.end(); ++it) {
+-        SPDLOG_INFO( "close fd: {}", *it);
+-        close(*it);
++    for (int fd : active_clients_) {
++        shutdown(fd, SHUT_RDWR);
+     }
+-    active_clients_.clear();
+ }
+ 
+ }
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+index 6da5886..618165e 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+@@ -3,6 +3,7 @@
+ #include <iostream>
+ #include <thread>
+ #include <atomic>
++#include <cstdint>
+ #include <functional>
+ #include <vector>
+ #include <mutex>
+@@ -14,9 +15,9 @@
+ #include <cstring>
+ #include "spdlog/spdlog.h"
+ 
+-#define VSTREAM_FRAME_MAX_SIZE (300*1024)
++#define VSTREAM_FRAME_MAX_SIZE (512*1024)
+ #define VSTREAM_PORT 8080
+-#define VSTREAM_FPS 15
++#define VSTREAM_FPS 30
+ #define VSTREAM_MAX_CLIENT 4
+ 
+ namespace znp {
+@@ -35,6 +36,8 @@ public:
+     int getClientNums();
+ 
+ private:
++    void start_locked();
++    void stop_locked();
+     void run_server();
+     void handle_client(int client_fd);
+     void capture_loop();
+@@ -42,11 +45,15 @@ private:
+     void remove_all_client();
+ 
+     int port_;
+-    int server_fd;
++    std::atomic<int> server_fd{-1};
+     GetFrameCallback get_frame_callback_;
+     std::atomic<bool> running_;
+     // std::shared_ptr<std::thread> server_thread_;
+     // std::shared_ptr<std::thread> capture_thread_;
++    std::thread server_thread_;
++    std::thread capture_thread_;
++    std::mutex lifecycle_mutex_;
++    std::condition_variable clients_cv_;
+     std::mutex clients_mutex_;
+     std::vector<int> active_clients_;
+     const int MAX_CLIENTS;
+@@ -55,10 +62,10 @@ private:
+ 
+     // Frame buffer and synchronization
+     unsigned char* frame_buffer_;
+-    int frame_size_;
++    int frame_size_{0};
+     std::mutex frame_mutex_;
+     std::condition_variable frame_cv_;
+-    bool has_new_frame_;
++    uint64_t frame_sequence_{0};
+ };
+ 
+ 

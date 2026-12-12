@@ -1,0 +1,82 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index 3887321..5d99a74 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -343,7 +343,7 @@ void AICamera<CameraT>::TimeLapseSavePicture(json &j_respond, int index) {
+ }
+ template <typename CameraT>
+ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
+-    std::lock_guard<std::mutex> lock(this->jpeg_write_mutex_);
++    std::unique_lock<std::mutex> lock(this->jpeg_write_mutex_);
+     if (this->camera_ && aiCameraInfo_.isTimelapsePhotographyActive_) {
+         this->aiCameraInfo_.isTimelapsePhotographyActive_ = false;
+         #if REAL_TIME_SAVE_VIDEO
+@@ -381,6 +381,64 @@ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
+                 j_respond["video_name"] = time_lapse_video_->GetPicName();
+                 j_respond["video_path"] = time_lapse_video_->GetPicPath();
+                 j_respond["video_duration"] = time_lapse_video_->GetVideoDuration();
++
++                // V4.1 AUTO OFFLOAD
++                const std::string video_dir =
++                    time_lapse_video_->GetPicName();
++
++                // Avoid nesting camera and offload mutexes.
++                lock.unlock();
++
++                try {
++                    std::lock_guard<std::mutex>
++                        queue_lock(offload_mutex_);
++
++                    if (!offload_ready_) {
++                        offload_ready_ =
++                            OffloadQueue::Initialize();
++                    }
++
++                    OffloadJob job;
++
++                    if (offload_ready_
++                        && OffloadQueue::Enqueue(
++                            video_dir,
++                            CAMERA_FARME_WIDTH,
++                            CAMERA_FARME_HIGHT,
++                            VIDEO_FPS,
++                            job)) {
++
++                        if (job.state == "failed") {
++                            SPDLOG_WARN(
++                                "Auto offload job failed: {}",
++                                job.id
++                            );
++                        } else {
++                            SPDLOG_INFO(
++                                "Auto offload queued: {} state={}",
++                                job.id,
++                                job.state
++                            );
++                        }
++
++                    } else {
++                        SPDLOG_WARN(
++                            "Auto offload enqueue failed: {}",
++                            video_dir
++                        );
++                    }
++
++                } catch (const std::exception& e) {
++                    SPDLOG_ERROR(
++                        "Auto offload exception: {}",
++                        e.what()
++                    );
++                } catch (...) {
++                    SPDLOG_ERROR(
++                        "Unknown auto offload exception"
++                    );
++                }
++
+             }
+             else {
+                 MessageCmdFailed(j_respond, "TimeLapseStop", "End halfway without saving the final result!!!");

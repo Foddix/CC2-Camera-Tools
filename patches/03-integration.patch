@@ -1,0 +1,557 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index fc8ad68..3887321 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -20,6 +20,7 @@
+ #include "comm_protocol.h"
+ #include "obico_client.h"
+ #include "video_encoder.h"
++#include <limits>
+ 
+ namespace znp {
+ template <typename CameraT>
+@@ -93,6 +94,14 @@ void AICamera<CameraT>::Start()
+             camera_->Start();
+         }
+         if (!camera_ || !camera_->IsReady()) return;
++
++        offload_ready_ = OffloadQueue::Initialize();
++
++        if (offload_ready_) {
++            SPDLOG_INFO("V4 offload queue initialized");
++        } else {
++            SPDLOG_ERROR("V4 offload queue unavailable");
++        }
+         if (this->loop_)
+         {
+             time_id = this->loop_->setInterval(
+@@ -111,7 +120,6 @@ void AICamera<CameraT>::Start()
+             std::string agora_pid = "";
+             json j_respond;
+ 
+-            SPDLOG_INFO("new appid: {} license: {} token: {} channel: {} agora_pid: {}", appid, license, token, channel, agora_pid);
+             RtcMonitorStart(j_respond, appid, license, token, channel, agora_pid);
+         #endif
+ 
+@@ -148,6 +156,11 @@ void AICamera<CameraT>::TimerHandle(hv::TimerID id) {
+         this->video_streamer_->restart();
+     }
+ 
++    try {
++        PollOffloadJobs();
++    } catch (const std::exception& e) {
++        SPDLOG_ERROR("Offload polling failed: {}", e.what());
++    }
+ }
+ 
+ template <typename CameraT>
+@@ -380,102 +393,254 @@ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
+ }
+ 
+ /*********************************************************** TimeLapseComposite  *********************************************************************************/
++
+ template <typename CameraT>
+-void AICamera<CameraT>::TimeLapseComposite(json &params, json &j_respond) {
+-    if (this->camera_)
+-    {
+-        if (!params.contains("video_name"))
+-        {
+-            JsonParseInvalidRequest(j_respond);
++void AICamera<CameraT>::TimeLapseComposite(
++    json &params,
++    json &j_respond) {
++
++    if (!camera_) {
++        MessageCmdFailed(
++            j_respond,
++            "Composite_video",
++            "NO Camera"
++        );
++        return;
++    }
++
++    if (!params.contains("video_name")
++        || !params["video_name"].is_string()) {
++
++        JsonParseInvalidRequest(j_respond);
++        return;
++    }
++
++    std::lock_guard<std::mutex> lock(offload_mutex_);
++
++    if (!offload_ready_) {
++        offload_ready_ = OffloadQueue::Initialize();
++    }
++
++    if (!offload_ready_) {
++        MessageCmdFailed(
++            j_respond,
++            "Composite_video",
++            "Offload queue unavailable"
++        );
++        return;
++    }
++
++    const std::string video_dir =
++        params["video_name"].get<std::string>();
++
++    OffloadJob job;
++
++    if (!OffloadQueue::Enqueue(
++            video_dir,
++            CAMERA_FARME_WIDTH,
++            CAMERA_FARME_HIGHT,
++            VIDEO_FPS,
++            job)) {
++
++        MessageCmdFailed(
++            j_respond,
++            "Composite_video",
++            "Unable to enqueue timelapse"
++        );
++        return;
++    }
++
++    if (job.state == "failed") {
++        MessageCmdFailed(
++            j_respond,
++            "Composite_video",
++            "Offload job failed"
++        );
++        return;
++    }
++
++    SPDLOG_INFO(
++        "Timelapse queued: {} state={}",
++        job.id,
++        job.state
++    );
++
++    MessageCmdSuccess(
++        j_respond,
++        "Composite_video"
++    );
++}
++
++
++template <typename CameraT>
++void AICamera<CameraT>::PollOffloadJobs() {
++
++    std::lock_guard<std::mutex> lock(offload_mutex_);
++
++    if (!respond_msg_) {
++        return;
++    }
++
++    if (!offload_ready_) {
++        offload_ready_ = OffloadQueue::Initialize();
++
++        if (!offload_ready_) {
+             return;
+         }
+-        uint32_t video_size= 0;
+-        std::string video_dir = params["video_name"];
+-        std::string video_name = video_dir + ".mp4";
+-        json camera_status;
+-        std::string json_string;
+-        MessageCompositeVideoStart(camera_status, video_name);
+-        json_string = MessageParseString(camera_status);
+-        this->respond_msg_(json_string);
+-        SPDLOG_INFO("Composite video start");
+-
+-        #if 0
+-            if (time_lapse_video_->Composite(video_dir, CAMERA_FARME_WIDTH, CAMERA_FARME_HIGHT, VIDEO_FPS) )
+-            {
+-            // time_lapse_video_->ClearPicture(video_dir);  // 清除缓存图片
+-            video_size = time_lapse_video_->GetVideoSize();
+-            std::string video_path = time_lapse_video_->GetVideoPath();
+-            MessageCompositeVideoFinish(camera_status, video_name, video_path, video_size);
+-            json_string = MessageParseString(camera_status);
+-            this->respond_msg_(json_string);
+-            SPDLOG_INFO("Composite video finish");
+-            MessageCmdSuccess(j_respond);
++    }
++
++    const auto jobs = OffloadQueue::ListJobs();
++
++    if (jobs.empty()) {
++        return;
++    }
++
++    const OffloadJob* selected = nullptr;
++
++    // Mantiene lo stesso lavoro fino al termine.
++
++    for (const auto& job : jobs) {
++        if (offload_started_jobs_.count(job.id)) {
++            selected = &job;
++            break;
++        }
++    }
++
++    if (!selected) {
++        offload_started_jobs_.clear();
++        offload_last_progress_.clear();
++
++        // Priorita ai lavori gia in elaborazione.
++
++        for (const auto& job : jobs) {
++            if (job.state == "processing") {
++                selected = &job;
++                break;
+             }
+-            else
+-            {
+-            MessageCompositeVideoFailed(camera_status, video_name);
+-            json_string = MessageParseString(camera_status);
+-            this->respond_msg_(json_string);
+-            SPDLOG_INFO("Composite video failed");
+-            MessageCmdFailed(j_respond);
++        }
++    }
++
++    if (!selected) {
++        for (const auto& job : jobs) {
++            if (job.state == "completed"
++                || job.state == "failed") {
++
++                selected = &job;
++                break;
+             }
+-        #else
+-                std::string pic_dir = TIME_LAPSE_PIC_PATH + video_dir;
+-                std::string pic_dir_link = "/tmp/pic_link";
+-                std::string cmd = "ln -s \'" + pic_dir + "\'" + " " + pic_dir_link;
+-                SPDLOG_INFO("cmd {}", cmd);
+-                std::system(cmd.c_str());
+-
+-                std::string video_path_ = TIME_LAPSE_VIDEO_PATH + video_name;
+-
+-                std::shared_ptr<ImageToVideoEncoder> encoder = std::make_shared<ImageToVideoEncoder>();
+-                encoder->set_progress_callback(
+-                        [this](double progress, bool& cancel) {
+-                            json camera_status;
+-                            std::string json_string;
+-                            MessageCompositeVideoProcess(camera_status, progress);
+-                            json_string = MessageParseString(camera_status);
+-                            this->respond_msg_(json_string);
+-                            SPDLOG_INFO("Composite video progress [{}] ", progress);
+-                        });
+-                const bool encoding_ok = encoder->encode_from_directory(pic_dir_link, video_path_, CAMERA_FARME_WIDTH, CAMERA_FARME_HIGHT, VIDEO_FPS);
+-                if (encoding_ok) {
+-                    SPDLOG_INFO("✅ Video saved to {}", video_path_);
+-                    video_size = CommonTools::getFileSize(video_path_);
+-                    MessageCompositeVideoFinish(camera_status, video_name, video_path_, video_size);
+-                    json_string = MessageParseString(camera_status);
+-                    this->respond_msg_(json_string);
+-                    SPDLOG_INFO("Composite video finish");
+-                    MessageCmdSuccess(j_respond, "Composite_video");
+-
+-                } else {
+-                    SPDLOG_INFO("❌ Encoding failed.");
+-                    MessageCompositeVideoFailed(camera_status, video_name);
+-                    json_string = MessageParseString(camera_status);
+-                    this->respond_msg_(json_string);
+-                    SPDLOG_INFO("Composite video failed");
+-                    MessageCmdFailed(j_respond, "Composite_video", "Composite video failed");
+-                }
++        }
++    }
+ 
+-                encoder.reset();
++    // Nessuna notifica di composizione mentre
++    // il lavoro attende la disponibilita del PC.
+ 
+-                cmd = "rm -rf " + pic_dir_link;
+-                SPDLOG_INFO("cmd {}", cmd);
+-                std::system(cmd.c_str());
++    if (!selected) {
++        return;
++    }
+ 
+-                if (encoding_ok) {
+-                cmd = "rm -rf \'" + pic_dir + "\'";
+-                SPDLOG_INFO("cmd {}", cmd);
+-                std::system(cmd.c_str());
+-                }
++    const OffloadJob& job = *selected;
++
++    if (!offload_started_jobs_.count(job.id)) {
++        json status;
++
++        MessageCompositeVideoStart(
++            status,
++            job.video_name
++        );
++
++        if (!respond_msg_(MessageParseString(status))) {
++            return;
++        }
++
++        offload_started_jobs_.insert(job.id);
++        offload_last_progress_[job.id] = -1.0f;
++    }
++
++    if (job.state == "processing") {
++        const float previous =
++            offload_last_progress_[job.id];
++
++        if (job.progress > previous) {
++            json status;
++
++            MessageCompositeVideoProcess(
++                status,
++                job.progress
++            );
++
++            if (respond_msg_(MessageParseString(status))) {
++                offload_last_progress_[job.id] =
++                    job.progress;
+             }
+-        #endif
+-    else
+-    {
+-        MessageCmdFailed(j_respond, "Composite_video", "NO Camera!!!");
++        }
++
++        return;
++    }
++
++    if (job.state == "pending") {
++        return;
++    }
++
++    json status;
++
++    if (job.state == "completed") {
++
++        if (job.video_size >
++            std::numeric_limits<uint32_t>::max()) {
++
++            SPDLOG_ERROR(
++                "Offload video exceeds protocol size limit"
++            );
++
++            MessageCompositeVideoFailed(
++                status,
++                job.video_name
++            );
++
++        } else {
++
++            MessageCompositeVideoFinish(
++                status,
++                job.video_name,
++                job.video_path,
++                static_cast<uint32_t>(job.video_size)
++            );
++        }
++
++    } else if (job.state == "failed") {
++
++        MessageCompositeVideoFailed(
++            status,
++            job.video_name
++        );
++
++    } else {
++        return;
++    }
++
++    if (!respond_msg_(MessageParseString(status))) {
++        return;
++    }
++
++    if (!OffloadQueue::MarkNotified(job.id)) {
++        SPDLOG_WARN(
++            "Unable to persist notification: {}",
++            job.id
++        );
++        return;
+     }
++
++    offload_started_jobs_.erase(job.id);
++    offload_last_progress_.erase(job.id);
++
++    SPDLOG_INFO(
++        "Offload job notified: {} state={}",
++        job.id,
++        job.state
++    );
+ }
+ 
++
+ /*********************************************************** AiDetection  *********************************************************************************/
+ template <typename CameraT>
+ void AICamera<CameraT>::AiDetection(json &params, json &j_respond) {
+@@ -539,7 +704,6 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+             {
+                 this->camera_->StartH264Stream();
+                 sleep(1);
+-                SPDLOG_INFO("default: appid: {} license: {} token: {} channel: {} uid: {}", appid, license, token, channel, uid);
+ 
+                 appid = params["appid"];
+                 license = params["license"];
+@@ -548,7 +712,6 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+                 uid = params["uid"];
+                 // agora_pid = params["agora_pid"];
+ 
+-                SPDLOG_INFO("new appid: {} license: {} token: {} channel: {} uid: {}", appid, license, token, channel, uid);
+ 
+                 RtcMonitorStart(j_respond, appid, license, token, channel, uid);
+             }
+diff --git a/elegoo/extras/ai_camera/module/offload/offload_queue.cpp b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+index 265d647..eb4cb12 100644
+--- a/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
++++ b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+@@ -263,6 +263,113 @@ bool HasPictures(const std::string& path) {
+     return found;
+ }
+ 
++
++void RemoveProtectedFrames(const std::string& path) {
++    DIR* dir = opendir(path.c_str());
++
++    if (!dir) {
++        return;
++    }
++
++    struct dirent* entry;
++
++    while ((entry = readdir(dir)) != nullptr) {
++        const std::string name = entry->d_name;
++
++        if (IsNumericJpeg(name) || name == "final.jpeg") {
++            unlink((path + "/" + name).c_str());
++        }
++    }
++
++    closedir(dir);
++    rmdir(path.c_str());
++}
++
++bool ProtectFrames(
++    const std::string& source,
++    const std::string& destination,
++    bool has_final) {
++
++    if (mkdir(destination.c_str(), 0700) != 0) {
++        return false;
++    }
++
++    DIR* dir = opendir(source.c_str());
++
++    if (!dir) {
++        rmdir(destination.c_str());
++        return false;
++    }
++
++    bool ok = true;
++    bool final_found = false;
++    size_t count = 0;
++
++    while (true) {
++        errno = 0;
++
++        struct dirent* entry = readdir(dir);
++
++        if (!entry) {
++            if (errno != 0) {
++                ok = false;
++            }
++            break;
++        }
++
++        const std::string name = entry->d_name;
++
++        const bool numeric = IsNumericJpeg(name);
++        const bool final_frame = name == "final.jpeg";
++
++        if (!numeric && !final_frame) {
++            continue;
++        }
++
++        const std::string src = source + "/" + name;
++        const std::string dst = destination + "/" + name;
++
++        struct stat st {};
++
++        if (lstat(src.c_str(), &st) != 0
++            || !S_ISREG(st.st_mode)
++            || st.st_size <= 0) {
++
++            ok = false;
++            break;
++        }
++
++        if (link(src.c_str(), dst.c_str()) != 0) {
++            ok = false;
++            break;
++        }
++
++        if (numeric) {
++            ++count;
++        }
++
++        if (final_frame) {
++            final_found = true;
++        }
++    }
++
++    closedir(dir);
++
++    if (count == 0 || final_found != has_final) {
++        ok = false;
++    }
++
++    if (ok) {
++        ok = SyncDirectory(destination);
++    }
++
++    if (!ok) {
++        RemoveProtectedFrames(destination);
++    }
++
++    return ok;
++}
++
+ bool IsValidState(const std::string& state) {
+     return state == "pending"
+         || state == "processing"
+@@ -411,7 +518,12 @@ bool OffloadQueue::Enqueue(
+     manifest["has_final_frame"] = has_final;
+ 
+     bool ok =
+-        AtomicWrite(
++        ProtectFrames(
++            picture_path,
++            staging + "/frames",
++            has_final
++        )
++        && AtomicWrite(
+             staging + "/job.json",
+             manifest.dump(2)
+         )
+@@ -424,6 +536,10 @@ bool OffloadQueue::Enqueue(
+             "0"
+         );
+ 
++    if (ok) {
++        ok = SyncDirectory(staging);
++    }
++
+     if (ok) {
+         ok = rename(
+             staging.c_str(),
+@@ -432,6 +548,7 @@ bool OffloadQueue::Enqueue(
+     }
+ 
+     if (!ok) {
++        RemoveProtectedFrames(staging + "/frames");
+         unlink((staging + "/job.json").c_str());
+         unlink((staging + "/state").c_str());
+         unlink((staging + "/progress").c_str());

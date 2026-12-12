@@ -1,0 +1,141 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/base/camera_base.h b/elegoo/extras/ai_camera/module/base/camera_base.h
+index 9cc4cfa..7cb166f 100644
+--- a/elegoo/extras/ai_camera/module/base/camera_base.h
++++ b/elegoo/extras/ai_camera/module/base/camera_base.h
+@@ -25,6 +25,7 @@ class CameraBase {
+ 
+   virtual void Start() = 0;
+   virtual void Stop() = 0;
++  virtual bool IsReady() const { return false; }
+   virtual void StartMjpgStream() {}
+   virtual void StartH264Stream() {}
+   virtual void StopMjpgStream() {}
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.h b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+index 8f839ec..9ade6f7 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.h
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+@@ -43,6 +43,7 @@ class AICamera : public CameraBase {
+ 
+   void Start() override;
+   void Stop() override;
++  bool IsReady() const override { return camera_ && camera_->IsReady(); }
+ 
+   void RegisterRespondFun(RespondMsg respond_msg) override;
+   void CmdHandle(json &j_requset, json &j_respond) override;
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+index c95d39b..289f156 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+@@ -33,6 +33,7 @@
+   void StopH264Stream(void);
+ 
+   bool GetFrameOfMjpeg(unsigned char* pBuf, int* pLen);
++   bool IsReady() const { return v4l2_MJPG_ && v4l2_MJPG_->IsOpen(); }
+   bool GetFrameOfH264(unsigned char* pBuf, int* pLen);
+   bool VideoStreamMjpgInit(void);
+   bool VideoStreamMjpgDeinit(void);
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.cpp b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+index 25e3581..73738bb 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.cpp
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+@@ -26,16 +26,22 @@ bool ClientConnection::send(const std::string& message) {
+ 
+ bool ClientConnection::receive(std::string& message) {
+     char buffer[MAX_RECEIVE];
+-    ssize_t bytes_received = recv(m_sockfd, buffer, MAX_RECEIVE - 1, 0);
+-    if (bytes_received > 0) {
+-        buffer[bytes_received - 1] = '\0';
+-        message.assign(buffer, bytes_received);
+-        return true;
++    while (true) {
++        auto pos = receive_buffer_.find(char(3));
++        if (pos != std::string::npos) {
++            if (pos > 256 * 1024) return false;
++            message = receive_buffer_.substr(0, pos);
++            receive_buffer_.erase(0, pos + 1);
++            return true;
++        }
++        if (receive_buffer_.size() > 256 * 1024) return false;
++        ssize_t n = recv(m_sockfd, buffer, sizeof(buffer), 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return false;
++        receive_buffer_.append(buffer, static_cast<size_t>(n));
+     }
+-    return false;
+ }
+ 
+-
+ ServerSocket::ServerSocket(const std::string& socket_path, Callback callback) : m_sockfd(-1) {
+     this->callback_ = callback;
+     m_sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.h b/elegoo/extras/ai_camera/module/comm/server_socket.h
+index cbd6ceb..dfb50ea 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.h
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.h
+@@ -33,6 +33,7 @@ public:
+ 
+ private:
+     int m_sockfd;
++    std::string receive_buffer_;
+     static const int MAX_RECEIVE = 4096; // Buffer size for receiving data
+ };
+ 
+diff --git a/elegoo/extras/ai_camera/module/control.cpp b/elegoo/extras/ai_camera/module/control.cpp
+index b02972d..c8b86c1 100644
+--- a/elegoo/extras/ai_camera/module/control.cpp
++++ b/elegoo/extras/ai_camera/module/control.cpp
+@@ -53,12 +53,22 @@ void Control::Start() {
+     }
+   );
+ 
+-  if (ai_camera_) ai_camera_->Start();
++  if (ai_camera_) {
++    ai_camera_->Start();
++    if (ai_camera_->IsReady()) {
++      json response;
++      MessageCameraInsert(response);
++      server_socket_->setCameraPresence(true, MessageParseString(response));
++    }
++  }
+ }
+ 
+ void Control::Stop() {
+   if (ai_camera_) {
+     isCameraDevice = false;
++    json response;
++    MessageCameraPullOut(response);
++    server_socket_->setCameraPresence(false, MessageParseString(response));
+     ai_camera_.reset();
+     this->camera_handler_ = nullptr;
+     SPDLOG_INFO("Control Stop ai_camera" );
+@@ -74,23 +84,9 @@ void Control::Loop() {
+ 
+ void Control::CameraStatusMonitor() {
+   bool status = CommonTools::isFileExists("/dev/video0");
+-  if (status!= isCameraDevice) {
+-    if (status) {
+-      Start();
+-      SPDLOG_WARN("Camera device insertion!");
+-      json jsonResponse;
+-      MessageCameraInsert(jsonResponse);
+-      std::string jsonString = MessageParseString(jsonResponse);
+-      this->server_socket_->sendMsg(jsonString);
+-    }
+-    else {
+-      Stop();
+-      SPDLOG_WARN("Camera device pull out!");
+-      json jsonResponse;
+-      MessageCameraPullOut(jsonResponse);
+-      std::string jsonString = MessageParseString(jsonResponse);
+-      this->server_socket_->sendMsg(jsonString);
+-    }
++  if (status != isCameraDevice) {
++    if (status) Start();
++    else Stop();
+   }
+ }
+ 

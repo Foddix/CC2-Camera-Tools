@@ -1,0 +1,55 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index aef983e..2081ec4 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -345,6 +345,8 @@ void AICamera<CameraT>::TimeLapseStop(json &j_respond) {
+         #else
+             if (time_lapse_video_ && time_lapse_video_->IsComplete()) {
+                 try {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
++                    this->camera_->DiscardPendingMjpegFrames();
+                     for (int attempt = 0; attempt < 30; ++attempt) {
+                         int length = PIC_MAX_SIZE;
+                         if (this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length) && length > 0 && length <= PIC_MAX_SIZE) {
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+index 289f156..67b593f 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.h
+@@ -33,6 +33,7 @@
+   void StopH264Stream(void);
+ 
+   bool GetFrameOfMjpeg(unsigned char* pBuf, int* pLen);
++   void DiscardPendingMjpegFrames() { if (videoListMjpg_) videoListMjpg_->DiscardPendingFrames(); }
+    bool IsReady() const { return v4l2_MJPG_ && v4l2_MJPG_->IsOpen(); }
+   bool GetFrameOfH264(unsigned char* pBuf, int* pLen);
+   bool VideoStreamMjpgInit(void);
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.cpp b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+index cb59dd5..e002d22 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.cpp
++++ b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+@@ -225,3 +225,9 @@ void VideoList::Reset(void) {
+ 
+   pthread_rwlock_unlock(&rwlock);
+ }
++
++void VideoList::DiscardPendingFrames() {
++  pthread_rwlock_wrlock(&rwlock);
++  nodeHDMIPtr = nodeWdPtr;
++  pthread_rwlock_unlock(&rwlock);
++}
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.h b/elegoo/extras/ai_camera/module/camera/video_list.h
+index 248bbd5..5ef937d 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.h
++++ b/elegoo/extras/ai_camera/module/camera/video_list.h
+@@ -53,6 +53,7 @@ class VideoList {
+   int ReadOneFrame(unsigned char *pBuf, int *pLen);
+   void SetNodeErrorFrame(void);
+   void Reset(void);
++  void DiscardPendingFrames();
+ 
+   int Append_write_node(char *pBuf, int length, int timeStamp, int start,
+                         int end);

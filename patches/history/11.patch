@@ -1,0 +1,123 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.cpp b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+index 73738bb..2b83be6 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.cpp
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+@@ -9,6 +9,7 @@
+  *****************************************************************************/
+ 
+ #include "server_socket.h"
++#include <chrono>
+ #include "ai_camera_pthread.h"
+ #include "spdlog/spdlog.h"
+ 
+@@ -66,31 +67,39 @@ ServerSocket::ServerSocket(const std::string& socket_path, Callback callback) :
+         throw std::runtime_error("Listen failed");
+     }
+ 
+-    CreateNewThread([this]() { serverLoop0();},  1*1024*1024, "ServerSocket0");
+-    CreateNewThread([this]() { serverLoop1();},  1*1024*1024, "ServerSocket1");
++    server_thread0_ = std::thread([this]() { serverLoop0(); });
++    server_thread1_ = std::thread([this]() { serverLoop1(); });
+ }
+ 
+ ServerSocket::~ServerSocket() {
+-    if (m_sockfd != -1) {
+-        close(m_sockfd);
+-        m_sockfd = -1;
++    running_ = false;
++    if (m_sockfd >= 0) ::shutdown(m_sockfd, SHUT_RDWR);
++    {
++        std::lock_guard<std::mutex> lock(clients_mutex_);
++        if (m0_client_connection) m0_client_connection->disconnect();
++        if (m1_client_connection) m1_client_connection->disconnect();
+     }
+-
++    if (server_thread0_.joinable()) server_thread0_.join();
++    if (server_thread1_.joinable()) server_thread1_.join();
++    if (m_sockfd >= 0) close(m_sockfd);
++    m_sockfd = -1;
+     unlink(m_addr.sun_path);
+ }
+ 
+ void ServerSocket::acceptConnection(std::shared_ptr<ClientConnection> &m_client_connection) {
+     sockaddr_un addr;
+     socklen_t addr_size = sizeof(addr);
+-    sleep(3);
++    if (!running_) return;
+     SPDLOG_DEBUG("Accepting connection ·······················");
+     int new_fd = accept(m_sockfd, (struct sockaddr*)&addr, &addr_size);
+     if (new_fd < 0) {
+         perror("Accept failed");
+-        throw std::runtime_error("Accept failed");
++        if (running_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        return;
+     }
+ 
+     std::lock_guard<std::mutex> lock(clients_mutex_);
++    if (!running_) { close(new_fd); return; }
+     m_client_connection = std::make_shared<ClientConnection>(new_fd);
+     if (camera_ready_) m_client_connection->send(camera_presence_message_);
+ }
+@@ -113,11 +122,11 @@ void ServerSocket::setCameraPresence(bool ready, const std::string& message) {
+ }
+ 
+ void ServerSocket::serverLoop0() {
+-    while(true) {
++    while(running_) {
+         acceptConnection(m0_client_connection);
+         SPDLOG_INFO("client0 connection!");
+         if (m0_client_connection) {
+-            while (true) {
++            while (running_) {
+                 std::string message;
+                 if (m0_client_connection->receive(message)) {
+                     SPDLOG_INFO("received client0 message: {}", message);
+@@ -134,11 +143,11 @@ void ServerSocket::serverLoop0() {
+ }
+ 
+ void ServerSocket::serverLoop1() {
+-    while(true) {
++    while(running_) {
+         acceptConnection(m1_client_connection);
+         SPDLOG_INFO("client1 connection!");
+         if (m1_client_connection) {
+-            while (true) {
++            while (running_) {
+                 std::string message;
+                 if (m1_client_connection->receive(message)) {
+                     SPDLOG_INFO("received client1 message: {}", message);
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.h b/elegoo/extras/ai_camera/module/comm/server_socket.h
+index dfb50ea..f57ac83 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.h
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.h
+@@ -10,6 +10,8 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <thread>
++#include <atomic>
+ #include <functional>
+ #include <iostream>
+ #include <memory>
+@@ -27,6 +29,7 @@ class ClientConnection {
+ public:
+     ClientConnection(int sockfd) : m_sockfd(sockfd) {}
+     ~ClientConnection() { close(m_sockfd); }
++    void disconnect() { ::shutdown(m_sockfd, SHUT_RDWR); }
+ 
+     bool send(const std::string& message);
+     bool receive(std::string& message);
+@@ -53,6 +56,9 @@ private:
+     int m_sockfd;
+     std::mutex comm_mutex_;
+     std::mutex clients_mutex_;
++    std::atomic<bool> running_{true};
++    std::thread server_thread0_;
++    std::thread server_thread1_;
+     bool camera_ready_{false};
+     std::string camera_presence_message_;
+     sockaddr_un m_addr;

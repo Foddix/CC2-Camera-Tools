@@ -1,0 +1,1291 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/CMakeLists.txt b/elegoo/extras/ai_camera/CMakeLists.txt
+index f7177e9..3439fbd 100644
+--- a/elegoo/extras/ai_camera/CMakeLists.txt
++++ b/elegoo/extras/ai_camera/CMakeLists.txt
+@@ -34,6 +34,7 @@ set(UART_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/module/uart")
+ set(COMM_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/module/comm")
+ set(VIDEO_STAREAM_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/module/video_stream")
+ set(UTIL_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/module/util")
++set(OFFLOAD_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/module/offload")
+ 
+ set(SPDLOG_INCLUDE_PATH "${THIRD_PARTY_DIR}/spdlog/include")
+ # set(RTSPSRC_NET_INCLUDE_PATH "${THIRD_PARTY_DIR}/RtspSrc/inc/net")
+@@ -56,6 +57,7 @@ include_directories(
+     ${COMM_INCLUDE_PATH}
+     ${VIDEO_STAREAM_INCLUDE_PATH}
+     ${UTIL_INCLUDE_PATH}
++    ${OFFLOAD_INCLUDE_PATH}
+     ${SPDLOG_INCLUDE_PATH}
+     # ${RTSPSRC_NET_INCLUDE_PATH}
+     # ${RTSPSRC_XOP_INCLUDE_PATH}
+@@ -97,6 +99,7 @@ set(SOURCE_FILES
+     ${PROJECT_SOURCE_DIR}/module/util/video_format_convert.cpp
+     ${PROJECT_SOURCE_DIR}/module/util/time_lapse_control.cpp
+     ${PROJECT_SOURCE_DIR}/module/util/video_encoder.cpp
++    ${PROJECT_SOURCE_DIR}/module/offload/offload_queue.cpp
+ )
+ 
+ # 创建可执行文件
+diff --git a/elegoo/extras/ai_camera/module/base/camera_base.h b/elegoo/extras/ai_camera/module/base/camera_base.h
+index 7cb166f..091903a 100644
+--- a/elegoo/extras/ai_camera/module/base/camera_base.h
++++ b/elegoo/extras/ai_camera/module/base/camera_base.h
+@@ -1,38 +1,54 @@
+-/***************************************************************************** 
++
++/*****************************************************************************
+  * @Author       : Jack
+  * @Date         : 2024-12-05 14:09:18
+  * @LastEditors  : Jack
+  * @LastEditTime : 2025-09-01 21:14:07
+- * @Description  : 
+- * 
+- * Copyright (c) 2024 by ELEGOO, All Rights Reserved. 
++ * @Description  :
++ *
++ * Copyright (c) 2024 by ELEGOO, All Rights Reserved.
+  *****************************************************************************/
+ 
+ #pragma once
+ 
++#include <functional>
++#include <string>
+ #include "json.hpp"
+ 
+ namespace znp {
+ 
+ using json = nlohmann::json;
+-using RespondMsg = std::function<void(const std::string&)>;   // 回复数据
++
++using RespondMsg = std::function<bool(const std::string&)>;
++
+ class CameraBase {
+  private:
+   /* data */
++
+  public:
+   CameraBase() {}
+   virtual ~CameraBase() {}
+ 
+   virtual void Start() = 0;
+   virtual void Stop() = 0;
+-  virtual bool IsReady() const { return false; }
++
++  virtual bool IsReady() const {
++    return false;
++  }
++
+   virtual void StartMjpgStream() {}
+   virtual void StartH264Stream() {}
+   virtual void StopMjpgStream() {}
+   virtual void StopH264Stream() {}
+ 
+-  virtual void CmdHandle(json &j_requset, json &j_respond) {}  // 系统信息获取
+-  virtual void RegisterRespondFun(RespondMsg respond_msg) {}
++  virtual void CmdHandle(
++      json &j_requset,
++      json &j_respond
++  ) {}
++
++  virtual void RegisterRespondFun(
++      RespondMsg respond_msg
++  ) {}
+ };
+ 
+-}  // namespace znp
++} // namespace znp
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.h b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+index b09c596..4d4e885 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.h
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.h
+@@ -13,9 +13,10 @@
+ #include <functional>
+ #include <iostream>
+ #include <map>
++#include <mutex>
++#include <set>
+ 
+ #include "camera_base.h"
+-// #include "communicator.h"
+ #include "server_socket.h"
+ #include "video_streamer.h"
+ #include "rtc_streamer.h"
+@@ -27,14 +28,18 @@
+ #include "time_lapse_control.h"
+ #include "json.hpp"
+ #include "common_tools.h"
++#include "offload_queue.h"
+ 
+ #include "hv/Event.h"
+ #include "hv/EventLoop.h"
+ #include "hv/hv.h"
+ 
+ #define REAL_TIME_SAVE_VIDEO 0
++
+ namespace znp {
++
+ using json = nlohmann::json;
++
+ template <class CameraT>
+ class AICamera : public CameraBase {
+  public:
+@@ -43,29 +48,73 @@ class AICamera : public CameraBase {
+ 
+   void Start() override;
+   void Stop() override;
+-  bool IsReady() const override { return camera_ && camera_->IsReady(); }
++
++  bool IsReady() const override {
++    return camera_ && camera_->IsReady();
++  }
+ 
+   void RegisterRespondFun(RespondMsg respond_msg) override;
+-  void CmdHandle(json &j_requset, json &j_respond) override;
+ 
+-  void TimeLapseControl(json &j_requset, json &j_respond);  // 延时摄影控制
+-  void TimeLapseComposite(json &params, json &j_respond);   // 延时摄影合成
+-  void AiDetection(json &params, json &j_respond);          // Ai检测
+-  void RtcMonitor(json &params, json &j_respond);           // rtc推流
++  void CmdHandle(
++      json &j_requset,
++      json &j_respond
++  ) override;
++
++  void TimeLapseControl(
++      json &j_requset,
++      json &j_respond
++  );
++
++  void TimeLapseComposite(
++      json &params,
++      json &j_respond
++  );
++
++  void AiDetection(
++      json &params,
++      json &j_respond
++  );
++
++  void RtcMonitor(
++      json &params,
++      json &j_respond
++  );
++
+  private:
+   void TimerHandle(hv::TimerID id);
+ 
+-  void TimeLapseStart(json &j_respond, std::string module_name, int t_frame, bool is_continue);
+-  void TimeLapseSavePicture(json &j_respond, int index);
+-  void TimeLapseStop(json &j_respond);
+-
+-  void RtcMonitorStart(json &j_respond, 
+-                      const std::string& appid, 
+-                      const std::string& license, 
+-                      const std::string& token, 
+-                      const std::string& channel, 
+-                      int uid);
+-  void RtcMonitorRefresh(json &j_respond, const std::string &new_token);
++  void PollOffloadJobs();
++
++  void TimeLapseStart(
++      json &j_respond,
++      std::string module_name,
++      int t_frame,
++      bool is_continue
++  );
++
++  void TimeLapseSavePicture(
++      json &j_respond,
++      int index
++  );
++
++  void TimeLapseStop(
++      json &j_respond
++  );
++
++  void RtcMonitorStart(
++      json &j_respond,
++      const std::string& appid,
++      const std::string& license,
++      const std::string& token,
++      const std::string& channel,
++      int uid
++  );
++
++  void RtcMonitorRefresh(
++      json &j_respond,
++      const std::string &new_token
++  );
++
+   void RtcMonitorStop(json &j_respond);
+   void RtcMonitorPause(json &j_respond);
+   void RtcMonitorResume(json &j_respond);
+@@ -74,22 +123,51 @@ class AICamera : public CameraBase {
+   int timer_delay_ms_{5*1000};
+ 
+   hv::TimerID time_id{};
++
+   std::string video_name_;
+   std::string video_stream_ip_;
+-  unsigned char * pic_buf_{nullptr};
++
++  unsigned char *pic_buf_{nullptr};
++
+   std::shared_ptr<CameraT> camera_{nullptr};
+-  std::shared_ptr<VideoStreamer> video_streamer_{nullptr};
+-  std::shared_ptr<RtcStreamer> rtc_streamer_{nullptr};
+-#if REAL_TIME_SAVE_VIDEO 
+-  std::shared_ptr<VideoFormatConvert> video_converter_{nullptr};   // 一边拍摄一边合成延时摄影视频时使用
++
++  std::shared_ptr<VideoStreamer>
++      video_streamer_{nullptr};
++
++  std::shared_ptr<RtcStreamer>
++      rtc_streamer_{nullptr};
++
++#if REAL_TIME_SAVE_VIDEO
++
++  std::shared_ptr<VideoFormatConvert>
++      video_converter_{nullptr};
++
+ #else
+-  std::shared_ptr<TimeLapseVideo> time_lapse_video_{nullptr};   // 先抓拍照片,最后合成延时摄影视频时使用
++
++  std::shared_ptr<TimeLapseVideo>
++      time_lapse_video_{nullptr};
++
+ #endif
++
+   RespondMsg respond_msg_;
++
+   hv::EventLoop *loop_{nullptr};
+-  
++
+   AICameraStatus aiCameraInfo_;
+-  std::mutex jpeg_write_mutex_;  // 保存JPEG图片互斥锁
++
++  std::mutex jpeg_write_mutex_;
++
++  // V4: gestione elaborazione esterna
++
++  std::mutex offload_mutex_;
++
++  std::map<std::string, float>
++      offload_last_progress_;
++
++  std::set<std::string>
++      offload_started_jobs_;
++
++  bool offload_ready_{false};
+ };
+ 
+-}  // namespace znp
++} // namespace znp
+diff --git a/elegoo/extras/ai_camera/module/control.cpp b/elegoo/extras/ai_camera/module/control.cpp
+index 24b7764..10bab69 100644
+--- a/elegoo/extras/ai_camera/module/control.cpp
++++ b/elegoo/extras/ai_camera/module/control.cpp
+@@ -1,3 +1,4 @@
++
+ /*****************************************************************************
+  * @Author       : Jack
+  * @Date         : 2024-10-31 21:52:39
+@@ -12,87 +13,149 @@
+ #include <csignal>
+ 
+ extern volatile std::sig_atomic_t shutdown_requested;
++
+ #include "execption/camera_execption.h"
+ #include "spdlog/spdlog.h"
+ #include "comm_protocol.h"
++
+ namespace znp {
+ 
+ Control::Control(std::string socket_path) {
+   socket_path_ = socket_path;
++
+   timer_loop_ = std::make_shared<hv::EventLoop>();
+ 
+-  server_socket_ = std::make_shared<ServerSocket>(socket_path,
+-      std::bind(&Control::OnPairMessageReceived, this, std::placeholders::_1));
++  server_socket_ = std::make_shared<ServerSocket>(
++      socket_path,
++      std::bind(
++          &Control::OnPairMessageReceived,
++          this,
++          std::placeholders::_1
++      )
++  );
++
++  timer_loop_->setInterval(
++      500,
++      std::bind(&Control::CameraStatusMonitor, this)
++  );
+ 
+-  timer_loop_->setInterval(500,
+-          std::bind(&Control::CameraStatusMonitor, this));    // 每隔500ms 检测设备文件是否存在
+   SPDLOG_INFO("Control create ok");
+ }
+ 
+ Control::~Control() {
+-  if (server_socket_) server_socket_->Stop();
++  if (server_socket_) {
++    server_socket_->Stop();
++  }
++
+   if (timer_loop_) {
+     this->timer_loop_->stop();
+   }
++
+   this->Stop();
+ }
+ 
+ void Control::Start() {
+   std::lock_guard<std::mutex> lock(camera_mutex_);
+-  if (isCameraDevice) return;
++
++  if (isCameraDevice) {
++    return;
++  }
++
+   const auto now = std::chrono::steady_clock::now();
+-  if (now < next_camera_retry_) return;
+-  next_camera_retry_ = now + std::chrono::seconds(5);
+ 
+-  ai_camera_ = std::make_shared<znp::AICamera<znp::UvcCamera>>(timer_loop_.get());
++  if (now < next_camera_retry_) {
++    return;
++  }
++
++  next_camera_retry_ =
++      now + std::chrono::seconds(5);
++
++  ai_camera_ =
++      std::make_shared<znp::AICamera<znp::UvcCamera>>(
++          timer_loop_.get()
++      );
+ 
+   RegisterCmdHandler(
+-    [this](json & j_request, json & j_respond) {
+-      if (this->ai_camera_) {
+-        return this->ai_camera_->CmdHandle(j_request, j_respond);
++      [this](json &j_request, json &j_respond) {
++        if (this->ai_camera_) {
++          this->ai_camera_->CmdHandle(
++              j_request,
++              j_respond
++          );
++        }
+       }
+-    });
++  );
+ 
+   this->ai_camera_->RegisterRespondFun(
+-    [this](const std::string& message) {
+-      if (this->server_socket_) {
++      [this](const std::string& message) -> bool {
++        if (!this->server_socket_) {
++          return false;
++        }
++
+         return this->server_socket_->sendMsg(message);
+       }
+-    }
+   );
+ 
+   if (ai_camera_) {
+     ai_camera_->Start();
++
+     if (ai_camera_->IsReady()) {
+       isCameraDevice = true;
++
+       json response;
++
+       MessageCameraInsert(response);
+-      server_socket_->setCameraPresence(true, MessageParseString(response));
++
++      server_socket_->setCameraPresence(
++          true,
++          MessageParseString(response)
++      );
++
+     } else {
+       camera_handler_ = nullptr;
+       ai_camera_.reset();
+-      SPDLOG_WARN("Camera initialization failed; retry in 5 seconds");
++
++      SPDLOG_WARN(
++          "Camera initialization failed; retry in 5 seconds"
++      );
+     }
+   }
+ }
+ 
+ void Control::Stop() {
+   std::lock_guard<std::mutex> lock(camera_mutex_);
++
+   if (ai_camera_) {
+     isCameraDevice = false;
++
+     json response;
++
+     MessageCameraPullOut(response);
+-    server_socket_->setCameraPresence(false, MessageParseString(response));
++
++    if (server_socket_) {
++      server_socket_->setCameraPresence(
++          false,
++          MessageParseString(response)
++      );
++    }
++
+     ai_camera_.reset();
++
+     this->camera_handler_ = nullptr;
+-    SPDLOG_INFO("Control Stop ai_camera" );
++
++    SPDLOG_INFO("Control Stop ai_camera");
+   }
+ }
+ 
+ void Control::Loop() {
+   if (timer_loop_) {
+     this->timer_loop_->run();
+-    SPDLOG_INFO("{}::{} run ", __FUNCTION__, __LINE__);
++
++    SPDLOG_INFO(
++        "{}::{} run ",
++        __FUNCTION__,
++        __LINE__
++    );
+   }
+ }
+ 
+@@ -101,54 +164,88 @@ void Control::CameraStatusMonitor() {
+     timer_loop_->stop();
+     return;
+   }
+-  bool status = CommonTools::isFileExists("/dev/video0");
++
++  bool status =
++      CommonTools::isFileExists("/dev/video0");
++
+   if (status != isCameraDevice) {
+-    if (status) Start();
+-    else Stop();
++    if (status) {
++      Start();
++    } else {
++      Stop();
++    }
+   }
+ }
+ 
+-void Control::MessageCmdParse(json &jsonRequest, json &jsonResponse) {
++void Control::MessageCmdParse(
++    json &jsonRequest,
++    json &jsonResponse) {
++
+   std::lock_guard<std::mutex> lock(camera_mutex_);
++
+   if (!ai_camera_) {
+     SPDLOG_ERROR("No AiCamera!");
++
+     MessageCameraNotFound(jsonResponse);
++
+     return;
+   }
+ 
+   jsonResponse["id"] = jsonRequest["id"];
+   jsonResponse["method"] = jsonRequest["method"];
++
+   if (this->camera_handler_) {
+-    this->camera_handler_(jsonRequest, jsonResponse);
++    this->camera_handler_(
++        jsonRequest,
++        jsonResponse
++    );
+   }
+ }
+ 
+-void Control::RegisterCmdHandler(Handler handler)
+-{
++void Control::RegisterCmdHandler(Handler handler) {
+   if (handler != nullptr) {
+     this->camera_handler_ = handler;
+   }
+ }
+ 
+-void Control::OnPairMessageReceived(const std::string &message) {
++void Control::OnPairMessageReceived(
++    const std::string &message) {
++
+   if (message.empty()) {
+     return;
+   }
++
+   try {
+-    json jsonRequest = nlohmann::json::parse(message);
++    json jsonRequest =
++        nlohmann::json::parse(message);
++
+     json jsonResponse;
+-    MessageCmdParse(jsonRequest, jsonResponse);
+-    std::string jsonString = MessageParseString(jsonResponse);
++
++    MessageCmdParse(
++        jsonRequest,
++        jsonResponse
++    );
++
++    std::string jsonString =
++        MessageParseString(jsonResponse);
++
+     this->server_socket_->sendMsg(jsonString);
+-  }
+-  catch (const std::exception &e) {
+-    SPDLOG_ERROR("Parse json error: {}", e.what());
++
++  } catch (const std::exception &e) {
++    SPDLOG_ERROR(
++        "Parse json error: {}",
++        e.what()
++    );
++
+     json jsonResponse;
++
+     MessageCmdNotFound(jsonResponse);
+-    std::string jsonString = MessageParseString(jsonResponse);
++
++    std::string jsonString =
++        MessageParseString(jsonResponse);
++
+     this->server_socket_->sendMsg(jsonString);
+   }
+-
+ }
+ 
+-}  // namespace znp
++} // namespace znp
+diff --git a/elegoo/extras/ai_camera/module/offload/offload_queue.cpp b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+new file mode 100644
+index 0000000..265d647
+--- /dev/null
++++ b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+@@ -0,0 +1,645 @@
++
++#include "offload_queue.h"
++
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#include <cerrno>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <cstdio>
++#include <cstring>
++#include <dirent.h>
++#include <fcntl.h>
++#include <cmath>
++#include <openssl/sha.h>
++#include "json.hpp"
++
++namespace znp {
++
++namespace {
++
++using Json = nlohmann::json;
++
++const std::string QUEUE_ROOT =
++    "/opt/usr/cc2-timelapse-queue";
++
++const std::string PICTURE_ROOT =
++    "/opt/usr/picture/";
++
++const std::string VIDEO_ROOT =
++    "/opt/usr/video/";
++
++bool IsDirectory(const std::string& path) {
++    struct stat st {};
++    return lstat(path.c_str(), &st) == 0
++        && S_ISDIR(st.st_mode);
++}
++
++bool IsRegularFile(const std::string& path) {
++    struct stat st {};
++    return lstat(path.c_str(), &st) == 0
++        && S_ISREG(st.st_mode);
++}
++
++bool IsPrivateDirectory(const std::string& path) {
++    struct stat st {};
++    return lstat(path.c_str(), &st) == 0
++        && S_ISDIR(st.st_mode)
++        && st.st_uid == geteuid()
++        && (st.st_mode & 0777) == 0700;
++}
++
++std::string GenerateJobId(const std::string& name) {
++    unsigned char digest[SHA256_DIGEST_LENGTH];
++
++    SHA256(
++        reinterpret_cast<const unsigned char*>(name.data()),
++        name.size(),
++        digest
++    );
++
++    static const char hex[] = "0123456789abcdef";
++
++    std::string result;
++    result.reserve(SHA256_DIGEST_LENGTH * 2);
++
++    for (unsigned char byte : digest) {
++        result.push_back(hex[byte >> 4]);
++        result.push_back(hex[byte & 0x0f]);
++    }
++
++    return result;
++}
++
++bool SyncDirectory(const std::string& path) {
++    int fd = open(
++        path.c_str(),
++        O_RDONLY | O_DIRECTORY | O_NOFOLLOW
++    );
++
++    if (fd < 0) {
++        return false;
++    }
++
++    bool ok = fsync(fd) == 0;
++    close(fd);
++
++    return ok;
++}
++
++bool AtomicWrite(const std::string& path,
++                 const std::string& content) {
++
++    std::string pattern = path + ".tmp.XXXXXX";
++
++    std::vector<char> temp(
++        pattern.begin(),
++        pattern.end()
++    );
++
++    temp.push_back('\0');
++
++    int fd = mkstemp(temp.data());
++
++    if (fd < 0) {
++        return false;
++    }
++
++    size_t written = 0;
++    bool ok = true;
++
++    while (written < content.size()) {
++        ssize_t n = write(
++            fd,
++            content.data() + written,
++            content.size() - written
++        );
++
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++
++        if (n <= 0) {
++            ok = false;
++            break;
++        }
++
++        written += static_cast<size_t>(n);
++    }
++
++    if (ok && fsync(fd) != 0) {
++        ok = false;
++    }
++
++    if (close(fd) != 0) {
++        ok = false;
++    }
++
++    if (ok && rename(temp.data(), path.c_str()) != 0) {
++        ok = false;
++    }
++
++    if (!ok) {
++        unlink(temp.data());
++        return false;
++    }
++
++    return SyncDirectory(
++        path.substr(0, path.find_last_of('/'))
++    );
++}
++
++bool ReadText(const std::string& path,
++              std::string& content) {
++
++    int fd = open(
++        path.c_str(),
++        O_RDONLY | O_NOFOLLOW | O_NONBLOCK
++    );
++
++    if (fd < 0) {
++        return false;
++    }
++
++    struct stat st {};
++
++    if (fstat(fd, &st) != 0
++        || !S_ISREG(st.st_mode)
++        || st.st_size < 0
++        || st.st_size > 65536) {
++
++        close(fd);
++        return false;
++    }
++
++    content.clear();
++
++    char buffer[4096];
++
++    while (true) {
++        ssize_t n = read(fd, buffer, sizeof(buffer));
++
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++
++        if (n < 0) {
++            close(fd);
++            return false;
++        }
++
++        if (n == 0) {
++            break;
++        }
++
++        if (content.size() + static_cast<size_t>(n) > 65536) {
++            close(fd);
++            return false;
++        }
++
++        content.append(buffer, static_cast<size_t>(n));
++    }
++
++    close(fd);
++    return true;
++}
++
++bool ReadJson(const std::string& path,
++              Json& value) {
++
++    std::string content;
++
++    if (!ReadText(path, content)) {
++        return false;
++    }
++
++    try {
++        value = Json::parse(content);
++        return value.is_object();
++    } catch (...) {
++        return false;
++    }
++}
++
++bool IsNumericJpeg(const std::string& name) {
++    if (name.size() <= 5
++        || name.substr(name.size() - 5) != ".jpeg") {
++        return false;
++    }
++
++    for (size_t i = 0; i < name.size() - 5; ++i) {
++        if (name[i] < '0' || name[i] > '9') {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool HasPictures(const std::string& path) {
++    DIR* dir = opendir(path.c_str());
++
++    if (!dir) {
++        return false;
++    }
++
++    bool found = false;
++    struct dirent* entry;
++
++    while ((entry = readdir(dir)) != nullptr) {
++        std::string name = entry->d_name;
++
++        if (IsNumericJpeg(name)
++            && IsRegularFile(path + "/" + name)) {
++
++            found = true;
++            break;
++        }
++    }
++
++    closedir(dir);
++    return found;
++}
++
++bool IsValidState(const std::string& state) {
++    return state == "pending"
++        || state == "processing"
++        || state == "completed"
++        || state == "failed";
++}
++
++bool IsValidSha256(const std::string& value) {
++    if (value.size() != 64) {
++        return false;
++    }
++
++    for (char c : value) {
++        if (!((c >= '0' && c <= '9')
++            || (c >= 'a' && c <= 'f'))) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++} // namespace anonimo
++
++bool OffloadQueue::Initialize() {
++    if (mkdir(QUEUE_ROOT.c_str(), 0700) != 0
++        && errno != EEXIST) {
++        return false;
++    }
++
++    return IsPrivateDirectory(QUEUE_ROOT);
++}
++
++bool OffloadQueue::IsValidName(
++    const std::string& name) {
++
++    if (name.empty() || name.size() > 240) {
++        return false;
++    }
++
++    if (name == "." || name == "..") {
++        return false;
++    }
++
++    if (name.size() >= 5
++        && name.substr(name.size() - 5) == ".temp") {
++        return false;
++    }
++
++    for (unsigned char c : name) {
++        if (c < 32 || c == 127
++            || c == '/' || c == '\\') {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool OffloadQueue::IsValidJobId(
++    const std::string& id) {
++
++    return IsValidSha256(id);
++}
++
++bool OffloadQueue::Enqueue(
++    const std::string& video_dir,
++    int width,
++    int height,
++    int fps,
++    OffloadJob& job) {
++
++    if (!Initialize()
++        || !IsValidName(video_dir)) {
++        return false;
++    }
++
++    if (width <= 0 || width > 1920
++        || height <= 0 || height > 1080
++        || fps <= 0 || fps > 60) {
++        return false;
++    }
++
++    const std::string id =
++        GenerateJobId(video_dir);
++
++    const std::string job_path =
++        QUEUE_ROOT + "/" + id;
++
++    if (IsPrivateDirectory(job_path)) {
++        return ReadJob(id, job);
++    }
++
++    const std::string picture_path =
++        PICTURE_ROOT + video_dir;
++
++    const std::string video_name =
++        video_dir + ".mp4";
++
++    const std::string video_path =
++        VIDEO_ROOT + video_name;
++
++    if (!IsDirectory(picture_path)
++        || !HasPictures(picture_path)) {
++        return false;
++    }
++
++    struct stat existing {};
++
++    if (lstat(video_path.c_str(), &existing) == 0
++        || errno != ENOENT) {
++        return false;
++    }
++
++    const bool has_final =
++        IsRegularFile(picture_path + "/final.jpeg");
++
++    std::string pattern =
++        QUEUE_ROOT + "/.new.XXXXXX";
++
++    std::vector<char> temp(
++        pattern.begin(),
++        pattern.end()
++    );
++
++    temp.push_back('\0');
++
++    if (!mkdtemp(temp.data())) {
++        return false;
++    }
++
++    const std::string staging = temp.data();
++
++    Json manifest;
++
++    manifest["version"] = 1;
++    manifest["id"] = id;
++    manifest["video_dir"] = video_dir;
++    manifest["video_name"] = video_name;
++    manifest["picture_path"] = picture_path;
++    manifest["video_path"] = video_path;
++    manifest["width"] = width;
++    manifest["height"] = height;
++    manifest["fps"] = fps;
++    manifest["final_hold_seconds"] = 3;
++    manifest["has_final_frame"] = has_final;
++
++    bool ok =
++        AtomicWrite(
++            staging + "/job.json",
++            manifest.dump(2)
++        )
++        && AtomicWrite(
++            staging + "/state",
++            "pending"
++        )
++        && AtomicWrite(
++            staging + "/progress",
++            "0"
++        );
++
++    if (ok) {
++        ok = rename(
++            staging.c_str(),
++            job_path.c_str()
++        ) == 0;
++    }
++
++    if (!ok) {
++        unlink((staging + "/job.json").c_str());
++        unlink((staging + "/state").c_str());
++        unlink((staging + "/progress").c_str());
++        rmdir(staging.c_str());
++
++        return ReadJob(id, job);
++    }
++
++    if (!SyncDirectory(QUEUE_ROOT)) {
++        return false;
++    }
++
++    return ReadJob(id, job);
++}
++
++bool OffloadQueue::ReadJob(
++    const std::string& job_id,
++    OffloadJob& job) {
++
++    if (!Initialize()
++        || !IsValidJobId(job_id)) {
++        return false;
++    }
++
++    const std::string path =
++        QUEUE_ROOT + "/" + job_id;
++
++    if (!IsPrivateDirectory(path)) {
++        return false;
++    }
++
++    Json manifest;
++
++    if (!ReadJson(path + "/job.json", manifest)) {
++        return false;
++    }
++
++    try {
++        if (manifest.at("version").get<int>() != 1
++            || manifest.at("id").get<std::string>() != job_id) {
++            return false;
++        }
++
++        std::string video_dir =
++            manifest.at("video_dir").get<std::string>();
++
++        if (!IsValidName(video_dir)
++            || GenerateJobId(video_dir) != job_id) {
++            return false;
++        }
++
++        OffloadJob current;
++
++        current.id = job_id;
++        current.video_name = video_dir + ".mp4";
++        current.picture_path = PICTURE_ROOT + video_dir;
++        current.video_path = VIDEO_ROOT + current.video_name;
++
++        if (manifest.at("video_name").get<std::string>() != current.video_name
++            || manifest.at("picture_path").get<std::string>() != current.picture_path
++            || manifest.at("video_path").get<std::string>() != current.video_path) {
++            return false;
++        }
++
++        current.width =
++            manifest.at("width").get<int>();
++
++        current.height =
++            manifest.at("height").get<int>();
++
++        current.fps =
++            manifest.at("fps").get<int>();
++
++        current.final_hold_seconds =
++            manifest.at("final_hold_seconds").get<int>();
++
++        current.has_final_frame =
++            manifest.at("has_final_frame").get<bool>();
++
++        if (current.width <= 0 || current.width > 1920
++            || current.height <= 0 || current.height > 1080
++            || current.fps <= 0 || current.fps > 60
++            || current.final_hold_seconds != 3) {
++            return false;
++        }
++
++        if (!ReadText(path + "/state", current.state)
++            || !IsValidState(current.state)) {
++            return false;
++        }
++
++        std::string progress;
++
++        if (ReadText(path + "/progress", progress)) {
++            std::istringstream input(progress);
++            float value = 0.0f;
++
++            if ((input >> value)
++                && std::isfinite(value)
++                && value >= 0.0f
++                && value <= 100.0f) {
++                current.progress = value;
++            }
++        }
++
++        if (current.state == "completed") {
++            Json result;
++
++            if (!ReadJson(path + "/result.json", result)) {
++                return false;
++            }
++
++            if (result.at("video_path").get<std::string>()
++                != current.video_path) {
++                return false;
++            }
++
++            current.video_size =
++                result.at("video_size").get<uint64_t>();
++
++            current.sha256 =
++                result.at("sha256").get<std::string>();
++
++            struct stat st {};
++
++            if (!IsValidSha256(current.sha256)
++                || current.video_size == 0
++                || lstat(current.video_path.c_str(), &st) != 0
++                || !S_ISREG(st.st_mode)
++                || st.st_size <= 0
++                || static_cast<uint64_t>(st.st_size)
++                    != current.video_size) {
++                return false;
++            }
++
++            current.progress = 100.0f;
++        }
++
++        if (current.state == "failed") {
++            ReadText(path + "/error", current.error);
++        }
++
++        job = current;
++        return true;
++
++    } catch (...) {
++        return false;
++    }
++}
++
++std::vector<OffloadJob> OffloadQueue::ListJobs() {
++
++    std::vector<OffloadJob> jobs;
++
++    if (!Initialize()) {
++        return jobs;
++    }
++
++    DIR* dir = opendir(QUEUE_ROOT.c_str());
++
++    if (!dir) {
++        return jobs;
++    }
++
++    struct dirent* entry;
++
++    while ((entry = readdir(dir)) != nullptr) {
++        std::string id = entry->d_name;
++
++        if (!IsValidJobId(id)) {
++            continue;
++        }
++
++        if (IsRegularFile(
++            QUEUE_ROOT + "/" + id + "/notified")) {
++            continue;
++        }
++
++        OffloadJob job;
++
++        if (ReadJob(id, job)) {
++            jobs.push_back(job);
++        }
++    }
++
++    closedir(dir);
++
++    return jobs;
++}
++
++bool OffloadQueue::MarkNotified(
++    const std::string& job_id) {
++
++    OffloadJob job;
++
++    if (!ReadJob(job_id, job)) {
++        return false;
++    }
++
++    if (job.state != "completed"
++        && job.state != "failed") {
++        return false;
++    }
++
++    return AtomicWrite(
++        QUEUE_ROOT + "/" + job_id + "/notified",
++        "1"
++    );
++}
++
++} // namespace znp
+diff --git a/elegoo/extras/ai_camera/module/offload/offload_queue.h b/elegoo/extras/ai_camera/module/offload/offload_queue.h
+new file mode 100644
+index 0000000..7fd3057
+--- /dev/null
++++ b/elegoo/extras/ai_camera/module/offload/offload_queue.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include <string>
++#include <vector>
++#include <cstdint>
++
++namespace znp {
++
++struct OffloadJob {
++    std::string id;
++    std::string video_name;
++    std::string picture_path;
++    std::string video_path;
++    std::string state;
++    std::string error;
++    std::string sha256;
++
++    int width = 0;
++    int height = 0;
++    int fps = 30;
++    int final_hold_seconds = 3;
++
++    float progress = 0.0f;
++    uint64_t video_size = 0;
++    bool has_final_frame = false;
++};
++
++class OffloadQueue {
++public:
++    static bool Initialize();
++
++    static bool Enqueue(
++        const std::string& video_dir,
++        int width,
++        int height,
++        int fps,
++        OffloadJob& job
++    );
++
++    static bool ReadJob(
++        const std::string& job_id,
++        OffloadJob& job
++    );
++
++    static std::vector<OffloadJob> ListJobs();
++
++    static bool MarkNotified(
++        const std::string& job_id
++    );
++
++private:
++    static bool IsValidName(
++        const std::string& name
++    );
++
++    static bool IsValidJobId(
++        const std::string& id
++    );
++};
++
++}

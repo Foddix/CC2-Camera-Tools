@@ -1,0 +1,20 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index 5d99a74..cd39f6c 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -707,6 +707,11 @@ void AICamera<CameraT>::AiDetection(json &params, json &j_respond) {
+         std::string token = "";
+         std::string printer_id = "";
+         std::string print_id = "";
++        // Do not submit a frame with blank credentials to the external client.
++        if (token.empty()) {
++            MessageCmdFailed(j_respond, "AiDetection", "External detection disabled");
++            return;
++        }
+         std::unique_ptr<unsigned char[]> ai_buffer(new unsigned char[PIC_MAX_SIZE]);
+         int length = 0;
+         bool get_frame = false;

@@ -1,0 +1,19 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+index 786a6b6..5304ecc 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+@@ -32,8 +32,8 @@
+ #define DEFAULT_RECV_VIDEO_BASENAME "recv_video"
+ #define DEFAULT_SEND_VIDEO_FRAME_RATE (30)
+ #define DEFAULT_BANDWIDTH_ESTIMATE_MIN_BITRATE (10 * 1000)
+-#define DEFAULT_BANDWIDTH_ESTIMATE_MAX_BITRATE (1000* 1000)
+-#define DEFAULT_BANDWIDTH_ESTIMATE_START_BITRATE (500000)
++#define DEFAULT_BANDWIDTH_ESTIMATE_MAX_BITRATE (4000 * 1000)
++#define DEFAULT_BANDWIDTH_ESTIMATE_START_BITRATE (2000000)
+ #define DEFAULT_SEND_AUDIO_FRAME_PERIOD_MS (20)
+ #define DEFAULT_PCM_SAMPLE_RATE (16000)
+ #define DEFAULT_PCM_CHANNEL_NUM (1)

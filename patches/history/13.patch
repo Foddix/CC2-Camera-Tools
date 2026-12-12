@@ -1,0 +1,97 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/main.cpp b/elegoo/extras/ai_camera/main.cpp
+index a9d2cf7..8891e28 100644
+--- a/elegoo/extras/ai_camera/main.cpp
++++ b/elegoo/extras/ai_camera/main.cpp
+@@ -23,13 +23,12 @@ void cleanup() {
+     }
+ }
+ 
++volatile std::sig_atomic_t shutdown_requested = 0;
++
+ void signal_handler(int signum) {
+-    std::cout << "Received signal: " << signum << ". Initiating cleanup..." << std::endl;
+-    cleanup();
+-    std::exit(EXIT_FAILURE);
++    shutdown_requested = 1;
+ }
+ 
+-
+ int main(int argc, char const *argv[]) {
+   std::atexit(cleanup);
+ 
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.cpp b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+index 2b83be6..0d8e6a1 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.cpp
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+@@ -67,12 +67,21 @@ ServerSocket::ServerSocket(const std::string& socket_path, Callback callback) :
+         throw std::runtime_error("Listen failed");
+     }
+ 
++    try {
+     server_thread0_ = std::thread([this]() { serverLoop0(); });
+     server_thread1_ = std::thread([this]() { serverLoop1(); });
++    } catch (...) {
++        Stop();
++        throw;
++    }
+ }
+ 
+ ServerSocket::~ServerSocket() {
+-    running_ = false;
++    Stop();
++}
++
++void ServerSocket::Stop() {
++    if (!running_.exchange(false)) return;
+     if (m_sockfd >= 0) ::shutdown(m_sockfd, SHUT_RDWR);
+     {
+         std::lock_guard<std::mutex> lock(clients_mutex_);
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.h b/elegoo/extras/ai_camera/module/comm/server_socket.h
+index f57ac83..d6e1299 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.h
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.h
+@@ -45,6 +45,7 @@ class ServerSocket {
+ public:
+     ServerSocket(const std::string& socket_path, Callback callback);
+     ~ServerSocket();
++    void Stop();
+     
+     void acceptConnection(std::shared_ptr<ClientConnection> &m_client_connection);
+     bool sendMsg(const std::string& message);
+diff --git a/elegoo/extras/ai_camera/module/control.cpp b/elegoo/extras/ai_camera/module/control.cpp
+index 8ae6103..3b81e22 100644
+--- a/elegoo/extras/ai_camera/module/control.cpp
++++ b/elegoo/extras/ai_camera/module/control.cpp
+@@ -9,6 +9,9 @@
+  *****************************************************************************/
+ 
+ #include "control.h"
++#include <csignal>
++
++extern volatile std::sig_atomic_t shutdown_requested;
+ #include "execption/camera_execption.h"
+ #include "spdlog/spdlog.h"
+ #include "comm_protocol.h"
+@@ -27,6 +30,7 @@ Control::Control(std::string socket_path) {
+ }
+ 
+ Control::~Control() {
++  if (server_socket_) server_socket_->Stop();
+   if (timer_loop_) {
+     this->timer_loop_->stop();
+   }
+@@ -86,6 +90,10 @@ void Control::Loop() {
+ }
+ 
+ void Control::CameraStatusMonitor() {
++  if (shutdown_requested) {
++    timer_loop_->stop();
++    return;
++  }
+   bool status = CommonTools::isFileExists("/dev/video0");
+   if (status != isCameraDevice) {
+     if (status) Start();

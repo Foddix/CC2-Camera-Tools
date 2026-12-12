@@ -1,0 +1,240 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+index ded0a86..0e15599 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+@@ -29,7 +29,7 @@ V4L2::V4L2(const char* device_name, int video_width, int video_hight,
+ }
+ 
+ V4L2::~V4L2() { 
+-  this->Stop(); 
++  this->Stop();
+ }
+ 
+ void V4L2::Start() {
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+index b816fb6..9a71602 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+@@ -27,29 +27,42 @@ VideoStreamer::~VideoStreamer() {
+ }
+ 
+ void VideoStreamer::start() {
+-    running_ = true;
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    if (running_) return;
++    stop_locked();
++    start_locked();
++}
+ 
+-    CreateNewThread([this]() { run_server();},  1*1024*1024, "VideoStreamServerLoop");
+-    CreateNewThread([this]() { capture_loop();},  1*1024*1024, "VideoStreamCaptureLoop");
++void VideoStreamer::start_locked() {
++    running_ = true;
++    try {
++        server_thread_ = std::thread([this]() { run_server(); });
++        capture_thread_ = std::thread([this]() { capture_loop(); });
++    } catch (...) {
++        stop_locked();
++        throw;
++    }
+ }
+ 
+ void VideoStreamer::stop() {
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    stop_locked();
++}
++
++void VideoStreamer::stop_locked() {
++    { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++    frame_cv_.notify_all();
++    if (server_thread_.joinable()) server_thread_.join();
+     remove_all_client();
+-    if (running_) {
+-        running_ = false;
+-        frame_cv_.notify_all();
+-    }
+-    usleep(100*1000);
+-    if (server_fd != -1) {
+-        close(server_fd);
+-        server_fd = -1;
+-    }
++    if (capture_thread_.joinable()) capture_thread_.join();
++    std::unique_lock<std::mutex> lock(clients_mutex_);
++    clients_cv_.wait(lock, [this]() { return active_clients_.empty(); });
+ }
+ 
+ void VideoStreamer::restart() {
+-    stop();
+-    usleep(1*1000*1000);
+-    start();
++    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
++    stop_locked();
++    start_locked();
+ }
+ 
+ bool VideoStreamer::isAlive() {
+@@ -57,14 +70,17 @@ bool VideoStreamer::isAlive() {
+ }
+ 
+ int VideoStreamer::getClientNums() {
++    std::lock_guard<std::mutex> lock(clients_mutex_);
+     return active_clients_.size();
+ }
+ 
+ void VideoStreamer::run_server() {
+-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
++    server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+     if (server_fd < 0) {
+         SPDLOG_ERROR("Failed to create socket\n");
+         server_fd = -1;
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -81,11 +97,12 @@ void VideoStreamer::run_server() {
+         perror("setsockopt(SO_REUSEPORT) failed");
+     }
+ 
+-    if (bind(server_fd, (sockaddr*)&address, sizeof(address)) < 0) {
++    if (::bind(server_fd.load(), (sockaddr*)&address, sizeof(address)) < 0) {
+         perror("Bind failed\n");
+         close(server_fd);
+         server_fd = -1;
+-        stop();
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -93,7 +110,8 @@ void VideoStreamer::run_server() {
+         SPDLOG_ERROR("Listen failed\n");
+         close(server_fd);
+         server_fd = -1;
+-        stop();
++        { std::lock_guard<std::mutex> lock(frame_mutex_); running_ = false; }
++        frame_cv_.notify_all();
+         return;
+     }
+ 
+@@ -105,10 +123,10 @@ void VideoStreamer::run_server() {
+         int client_fd = accept(server_fd, (sockaddr*)&client_addr, &addr_len);
+         if (client_fd < 0) {
+             if (!running_) break;
++            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+             SPDLOG_ERROR("Accept failed\n");
+             continue;
+         }
+-        SPDLOG_INFO("New client connectting!!! active_clients_.size(): {} fd: {} ", active_clients_.size(), client_fd );
+         {
+             std::lock_guard<std::mutex> lock(clients_mutex_);
+             if (active_clients_.size() >= MAX_CLIENTS) {
+@@ -118,10 +136,17 @@ void VideoStreamer::run_server() {
+             }
+             active_clients_.push_back(client_fd);
+         }
+-        SPDLOG_INFO("active_clients_ nums:  {} ", active_clients_.size() );
+-        std::thread(&VideoStreamer::handle_client, this, client_fd).detach();
++        try {
++            std::thread([this, client_fd]() {
++                try { handle_client(client_fd); }
++                catch (...) { remove_client(client_fd); }
++            }).detach();
++        } catch (...) {
++            remove_client(client_fd);
++        }
+     }
+     SPDLOG_INFO("close(server_fd) ");
++    close(server_fd.exchange(-1));
+ }
+ 
+ void VideoStreamer::handle_client(int client_fd) {
+@@ -145,7 +170,6 @@ void VideoStreamer::handle_client(int client_fd) {
+                 "Content-Length: 0\r\n"
+                 "\r\n";
+             send(client_fd, preflight_response, strlen(preflight_response), MSG_NOSIGNAL);
+-            close(client_fd);
+             remove_client(client_fd);
+             return;
+         }
+@@ -157,13 +181,11 @@ void VideoStreamer::handle_client(int client_fd) {
+             "\r\n";
+         if (send(client_fd, response, strlen(response), MSG_NOSIGNAL) < 0) {
+             SPDLOG_ERROR("Failed to send header\n");
+-            close(client_fd);
+             remove_client(client_fd);
+             return;
+         }
+     }
+     else {
+-        close(client_fd);
+         remove_client(client_fd);
+         return;
+     }
+@@ -225,7 +247,6 @@ void VideoStreamer::handle_client(int client_fd) {
+         }
+     }
+ 
+-    close(client_fd);
+     remove_client(client_fd);
+ }
+ 
+@@ -258,20 +279,19 @@ void VideoStreamer::remove_client(int client_fd) {
+     std::lock_guard<std::mutex> lock(clients_mutex_);
+     for (auto it = active_clients_.begin(); it != active_clients_.end(); ++it) {
+         if (*it == client_fd) {
++            close(client_fd);
+             active_clients_.erase(it);
+             break;
+         }
+     }
+-    SPDLOG_INFO( "active_clients_ nums: {}", active_clients_.size());
++    clients_cv_.notify_all();
+ }
+ 
+ void VideoStreamer::remove_all_client() {
+     std::lock_guard<std::mutex> lock(clients_mutex_);
+-    for (auto it = active_clients_.begin(); it != active_clients_.end(); ++it) {
+-        SPDLOG_INFO( "close fd: {}", *it);
+-        close(*it);
++    for (int fd : active_clients_) {
++        shutdown(fd, SHUT_RDWR);
+     }
+-    active_clients_.clear();
+ }
+ 
+ }
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+index 06186f4..618165e 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+@@ -36,6 +36,8 @@ public:
+     int getClientNums();
+ 
+ private:
++    void start_locked();
++    void stop_locked();
+     void run_server();
+     void handle_client(int client_fd);
+     void capture_loop();
+@@ -43,11 +45,15 @@ private:
+     void remove_all_client();
+ 
+     int port_;
+-    int server_fd{-1};
++    std::atomic<int> server_fd{-1};
+     GetFrameCallback get_frame_callback_;
+     std::atomic<bool> running_;
+     // std::shared_ptr<std::thread> server_thread_;
+     // std::shared_ptr<std::thread> capture_thread_;
++    std::thread server_thread_;
++    std::thread capture_thread_;
++    std::mutex lifecycle_mutex_;
++    std::condition_variable clients_cv_;
+     std::mutex clients_mutex_;
+     std::vector<int> active_clients_;
+     const int MAX_CLIENTS;

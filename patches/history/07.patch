@@ -1,0 +1,91 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index 0ff0b97..f9520a5 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -61,6 +61,8 @@ template <typename CameraT>
+ AICamera<CameraT>::~AICamera() {
+     SPDLOG_INFO("time_id: {}", time_id);
+     loop_->killTimer(time_id);
++    if (rtc_streamer_) rtc_streamer_.reset();
++    if (video_streamer_) video_streamer_.reset();
+     if (pic_buf_) {
+         delete []pic_buf_;
+     }
+@@ -546,7 +548,6 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+                 SPDLOG_INFO("new appid: {} license: {} token: {} channel: {} uid: {}", appid, license, token, channel, uid);
+ 
+                 RtcMonitorStart(j_respond, appid, license, token, channel, uid);
+-                MessageCmdSuccess(j_respond, "RtcMonitorStart");
+             }
+         }
+         else if (params["status"] == "refresh")
+@@ -558,23 +559,19 @@ void AICamera<CameraT>::RtcMonitor(json &params, json &j_respond) {
+             }
+             token = params["token"];
+             RtcMonitorRefresh(j_respond, token);
+-            MessageCmdSuccess(j_respond, "RtcMonitorRefresh");
+         }
+         else if (params["status"] == "stop")
+         {
+-            this->camera_->StopH264Stream();
+             RtcMonitorStop(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorStop");
++            this->camera_->StopH264Stream();
+         }
+         else if (params["status"] == "pause")
+         {
+             RtcMonitorPause(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorPause");
+         }
+         else if (params["status"] == "resume")
+         {
+             RtcMonitorResume(j_respond);
+-            MessageCmdSuccess(j_respond, "RtcMonitorResume");
+         }
+ 
+         else
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
+index ef28ddf..281e232 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_camera_without_uart.cpp
+@@ -20,6 +20,7 @@ UvcCamera::UvcCamera() {
+  }
+  
+  UvcCamera::~UvcCamera() {
++    StopH264Stream();
+     StopMjpgStream();
+     SPDLOG_INFO("UvcCamera Close\n");
+  }
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.h b/elegoo/extras/ai_camera/module/comm/server_socket.h
+index b055372..cbd6ceb 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.h
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <functional>
+ #include <iostream>
+ #include <memory>
+ #include <cstring>  // For memset
+@@ -43,12 +44,16 @@ public:
+     
+     void acceptConnection(std::shared_ptr<ClientConnection> &m_client_connection);
+     bool sendMsg(const std::string& message);
++    void setCameraPresence(bool ready, const std::string& message);
+     void serverLoop0();
+     void serverLoop1();
+ 
+ private:
+     int m_sockfd;
+     std::mutex comm_mutex_;
++    std::mutex clients_mutex_;
++    bool camera_ready_{false};
++    std::string camera_presence_message_;
+     sockaddr_un m_addr;
+     Callback callback_; // 数据处理回调函数
+     std::shared_ptr<ClientConnection> m0_client_connection;  // 与客户端0通信

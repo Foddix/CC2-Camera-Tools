@@ -1,0 +1,93 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index 056cd87..1b98c6e 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -44,6 +44,7 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+                 [this](unsigned char *frame, int *size) {
+                     if (this->camera_) {
+                         return this->camera_->GetFrameOfMjpeg(frame, size);
++                   } else { return false;
+                     }
+               });
+ 
+@@ -51,6 +52,7 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+               [this](unsigned char *frame, int *size) {
+                 if (this->camera_) {
+                   return this->camera_->GetFrameOfH264(frame, size);
++                 } else { return false;
+                 }
+               });
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+index c0a57e1..ded0a86 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+@@ -29,13 +29,13 @@ V4L2::V4L2(const char* device_name, int video_width, int video_hight,
+ }
+ 
+ V4L2::~V4L2() { 
+-  if (IsOpen()) this->Stop(); 
++  this->Stop(); 
+ }
+ 
+ void V4L2::Start() {
+   if (this->Open()) {
+     this->isAlive_ = true;
+-    CreateNewThread([this]() { GetFramesThread();},  2*1024*1024, "V4L2"+device_);
++    capture_thread_ = std::thread([this]() { GetFramesThread(); });
+   }
+   else {
+     SPDLOG_ERROR("Open failed");
+@@ -91,9 +91,10 @@ bool V4L2::Open() {
+ }
+ 
+ void V4L2::Close() {
+-  if ((this->isAlive_) && (this->fd_ < 0)) {
+-    this->isAlive_ = false;
+-  }
++  isAlive_ = false;
++  if (capture_thread_.joinable()) capture_thread_.join();
++  std::lock_guard<std::mutex> lock(video_ioctl_mutex_);
++  if (fd_ < 0) return;
+   StopStreaming();
+   UnmapBuffers();
+   CloseDevice();
+@@ -399,6 +400,7 @@ bool V4L2::GetOneFrame(uint8_t* pbuf, int* len) {
+     SPDLOG_ERROR("param error!");
+     return false;
+   }
++  std::lock_guard<std::mutex> lock(this->video_ioctl_mutex_);
+   if (!IsOpen()) {
+     SPDLOG_WARN("camera is not ready!");
+     return false;
+@@ -407,13 +409,12 @@ bool V4L2::GetOneFrame(uint8_t* pbuf, int* len) {
+   memset(&buf, 0, sizeof(buf));
+   buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+   buf.memory = V4L2_MEMORY_MMAP;
+-  std::lock_guard<std::mutex> lock(this->video_ioctl_mutex_);
+   {
+     if (ioctl(this->fd_, VIDIOC_DQBUF, &buf) < 0) {
+       SPDLOG_ERROR("Error dequeuing: {}", std::string(strerror(errno)));
+       return false;
+     }
+-    SPDLOG_INFO("Frame size: {} bytes, index[{}]", buf.bytesused,
++    SPDLOG_DEBUG("Frame size: {} bytes, index[{}]", buf.bytesused,
+                 buf.index);
+     if (buf.index >= BUFFER_COUNT || this->buffers_[buf.index] == nullptr || this->buffers_[buf.index] == MAP_FAILED || buf.bytesused > this->buffer_lengths_[buf.index] || *len <= 0 || buf.bytesused == 0 || buf.bytesused > static_cast<unsigned int>(*len) || (buf.flags & V4L2_BUF_FLAG_ERROR)) { *len = 0; ioctl(this->fd_, VIDIOC_QBUF, &buf); return false; }
+     *len = buf.bytesused;
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+index 45a10e8..0d5a43c 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+@@ -64,6 +64,7 @@ class V4L2 {
+   struct v4l2_buffer buf_;
+   std::atomic<bool> isAlive_;
+   V4l2CallBack v4l2_callback_;
++  std::thread capture_thread_;
+   std::mutex video_ioctl_mutex_;  // 视频操作互斥锁
+ };
+ }

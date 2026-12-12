@@ -1,0 +1,24 @@
+services:
+  worker:
+    build:
+      context: .
+    environment:
+      CC2_PRINTER_HOST: "${CC2_PRINTER_HOST:?Set CC2_PRINTER_HOST in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    volumes:
+      - type: bind
+        source: ./keys
+        target: /keys
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false

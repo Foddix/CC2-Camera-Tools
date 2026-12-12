@@ -1,0 +1,440 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index b9ae101..056cd87 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -9,6 +9,8 @@
+  *****************************************************************************/
+ 
+  #include <random>
++#include <thread>
++#include <chrono>
+ #include "ai_camera.h"
+ #include "uvc_camera_without_uart.h"
+ #include "camera_execption.h"
+@@ -298,9 +300,11 @@ void AICamera<CameraT>::TimeLapseSavePicture(json &j_respond, int index) {
+     }
+     int length = 0;
+     bool get_frame = false;
++        int capture_attempts = 0;
+     do {
++        length = PIC_MAX_SIZE;
+         get_frame = this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length);
+-    }while (!get_frame);
++        if (!get_frame) std::this_thread::sleep_for(std::chrono::milliseconds(20)); }while (!get_frame && ++capture_attempts < 60);
+ 
+     if (get_frame)
+     {
+@@ -455,10 +459,13 @@ void AICamera<CameraT>::AiDetection(json &params, json &j_respond) {
+         std::string print_id = "";
+         int length = 0;
+         bool get_frame = false;
++        int capture_attempts = 0;
+         do {
++        length = PIC_MAX_SIZE;
+             get_frame = this->camera_->GetFrameOfMjpeg(this->pic_buf_, &length);
+-        }while (!get_frame);
++            if (!get_frame) std::this_thread::sleep_for(std::chrono::milliseconds(20)); }while (!get_frame && ++capture_attempts < 60);
+ 
++        if (!get_frame || length <= 0 || length > PIC_MAX_SIZE) { MessageCmdFailed(j_respond, "AiDetection", "GetFrameOfMjpeg failed"); return; }
+         if(SuperDetectionTest(token, printer_id, print_id, pic_buf_, length, j_respond) == 0)
+         {
+             MessageCmdSuccess(j_respond, "AiDetection");
+diff --git a/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h b/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
+index bd767d0..ef35b92 100644
+--- a/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
++++ b/elegoo/extras/ai_camera/module/camera/time_lapse_photo.h
+@@ -13,7 +13,7 @@
+ #include <iostream>
+ 
+ namespace znp {
+-#define PIC_MAX_SIZE 1 * 100 * 1024
++#define PIC_MAX_SIZE (512*1024)
+ #define TIME_LAPSE_PIC_PATH "/opt/usr/picture/"
+ #define TIME_LAPSE_VIDEO_PATH "/opt/usr/video/"
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_config_info.h b/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
+index 9306764..14744ee 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_config_info.h
+@@ -14,11 +14,11 @@
+ #include <iostream>
+ #include <string>
+ 
+-#define CAMERA_FPS 20
++#define CAMERA_FPS 30
+ #define VIDEO_FPS 30
+ #define CAMERA_UART_BOAD 115200
+-#define CAMERA_FARME_WIDTH 640
+-#define CAMERA_FARME_HIGHT 360
++#define CAMERA_FARME_WIDTH 1280
++#define CAMERA_FARME_HIGHT 720
+ #define CAMERA_UART_TIMEOUT_MS 5*1000
+ #define CAMERA_UART_OFFLINE_MS 10*1000
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+index fee3e28..c0a57e1 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+@@ -206,6 +206,8 @@ bool V4L2::SetFormat() {
+     return false;
+   }
+ 
++  SPDLOG_INFO("Negotiated resolution: {}x{}, format: {}, sizeimage: {}", fmt.fmt.pix.width, fmt.fmt.pix.height, fmt.fmt.pix.pixelformat, fmt.fmt.pix.sizeimage);
++  if (fmt.fmt.pix.width != video_width_ || fmt.fmt.pix.height != video_hight_ || fmt.fmt.pix.pixelformat != video_format_) { SPDLOG_ERROR("Unexpected V4L2 format"); return false; }
+   memset(&stream_param, 0, sizeof(stream_param));
+   stream_param.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+ 
+@@ -216,6 +218,7 @@ bool V4L2::SetFormat() {
+       SPDLOG_ERROR("VIDIOC_S_PARM");
+       return false;
+   }
++  SPDLOG_INFO("Negotiated frame interval: {}/{} seconds", stream_param.parm.capture.timeperframe.numerator, stream_param.parm.capture.timeperframe.denominator);
+   SPDLOG_INFO("Set Format success!");
+   return true;
+ }
+@@ -234,6 +237,9 @@ bool V4L2::RequestBuffers() {
+   if (ioctl(this->fd_, VIDIOC_REQBUFS, &req) < 0) {
+     SPDLOG_ERROR("Error requesting buffers: {}", std::string(strerror(errno)));
+     return false;
++  } else if (req.count < BUFFER_COUNT) {
++    SPDLOG_ERROR("Insufficient V4L2 buffers: {}", req.count);
++    return false;
+   } else {
+     return true;
+   }
+@@ -262,6 +268,7 @@ bool V4L2::MapBuffers() {
+       SPDLOG_ERROR("Error mapping buffer: {}", std::string(strerror(errno)));
+       return false;
+     }
++    this->buffer_lengths_[i] = this->buf_.length;
+     // 确保每个缓冲区都被排队
+     if (ioctl(this->fd_, VIDIOC_QBUF, &this->buf_) < 0) {
+         SPDLOG_ERROR("Error queuing buffer index {}: {}", i, std::string(strerror(errno)));
+@@ -279,8 +286,10 @@ bool V4L2::UnmapBuffers() {
+   }
+ 
+   for (int i = 0; i < BUFFER_COUNT; ++i) {
+-    if (this->buffers_[i] != MAP_FAILED) {
+-      munmap(this->buffers_[i], this->buf_.length);
++    if (this->buffers_[i] != nullptr && this->buffers_[i] != MAP_FAILED && this->buffer_lengths_[i] > 0) {
++      munmap(this->buffers_[i], this->buffer_lengths_[i]);
++      this->buffers_[i] = nullptr;
++      this->buffer_lengths_[i] = 0;
+     }
+   }
+   return true;
+@@ -369,7 +378,7 @@ void V4L2::GetFramesThread() {
+         continue;
+       }
+       // SPDLOG_INFO("Frame size: {} bytes, index[{}] fps_: {}", buf.bytesused, buf.index, fps_);
+-      if (this->v4l2_callback_) {
++      if (this->v4l2_callback_ && buf.index < BUFFER_COUNT && this->buffers_[buf.index] != nullptr && this->buffers_[buf.index] != MAP_FAILED && buf.bytesused > 0 && buf.bytesused <= this->buffer_lengths_[buf.index] && !(buf.flags & V4L2_BUF_FLAG_ERROR)) {
+         this->v4l2_callback_(this->buffers_[buf.index], buf.bytesused);
+       }
+ 
+@@ -406,6 +415,7 @@ bool V4L2::GetOneFrame(uint8_t* pbuf, int* len) {
+     }
+     SPDLOG_INFO("Frame size: {} bytes, index[{}]", buf.bytesused,
+                 buf.index);
++    if (buf.index >= BUFFER_COUNT || this->buffers_[buf.index] == nullptr || this->buffers_[buf.index] == MAP_FAILED || buf.bytesused > this->buffer_lengths_[buf.index] || *len <= 0 || buf.bytesused == 0 || buf.bytesused > static_cast<unsigned int>(*len) || (buf.flags & V4L2_BUF_FLAG_ERROR)) { *len = 0; ioctl(this->fd_, VIDIOC_QBUF, &buf); return false; }
+     *len = buf.bytesused;
+     memcpy(pbuf, this->buffers_[buf.index], buf.bytesused);
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+index 5bf25ba..45a10e8 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.h
+@@ -59,7 +59,8 @@ class V4L2 {
+   int video_hight_;
+   int fps_;
+   unsigned int video_format_;
+-  unsigned char* buffers_[4];
++  unsigned char* buffers_[4]{};
++  size_t buffer_lengths_[4]{};
+   struct v4l2_buffer buf_;
+   std::atomic<bool> isAlive_;
+   V4l2CallBack v4l2_callback_;
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.cpp b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+index bf510d6..cb59dd5 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.cpp
++++ b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+@@ -89,11 +89,12 @@ int VideoList::ReadOneFrame(unsigned char *pBuf, int *pLen) {
+ 
+   int err = 0;
+ 
+-  if (pthread_rwlock_tryrdlock(&rwlock) != 0) {
++  if (pthread_rwlock_trywrlock(&rwlock) != 0) {
+     return -1;
+   }
+ 
+   if (nodeHDMIPtr != nodeWdPtr) {
++    if (nodeHDMIPtr->frameError || nodeHDMIPtr->nodeContent.length <= 0 || nodeHDMIPtr->nodeContent.length > SIZE_OF_FRAME || nodeHDMIPtr->nodeContent.length > *pLen) { nodeHDMIPtr = nodeHDMIPtr->next; *pLen = 0; pthread_rwlock_unlock(&rwlock); return -1; }
+     memcpy(pBuf, nodeHDMIPtr->nodeContent.buf, nodeHDMIPtr->nodeContent.length);
+     memcpy(pLen, &nodeHDMIPtr->nodeContent.length, sizeof(int));
+ 
+@@ -128,14 +129,18 @@ int VideoList::AppendWriteNode(unsigned char *pBuf, int length,
+     return -1;
+   }
+ 
+-  if ((nodeWdPtr->nodeContent.length + length) > SIZE_OF_FRAME) {
+-    printf("Current One Frame Video Data[%d]:Out Of Rang[%d]!!!\n",
+-           nodeWdPtr->nodeContent.length + length, SIZE_OF_FRAME);
++  pthread_rwlock_wrlock(&rwlock);
++
++  if (nodeWdPtr->nodeContent.appendPtr < 0 || nodeWdPtr->nodeContent.appendPtr > SIZE_OF_FRAME || length > SIZE_OF_FRAME - nodeWdPtr->nodeContent.appendPtr) {
++    nodeWdPtr->nodeContent.length = 0;
++    nodeWdPtr->nodeContent.appendPtr = 0;
++    nodeWdPtr->frameError = true;
++    pthread_rwlock_unlock(&rwlock);
+     return -1;
+   }
+ 
+-  pthread_rwlock_wrlock(&rwlock);
+ 
++  if (FrameFlag == FRAME_START || (FrameFlag == FRAME_END && nodeWdPtr->nodeContent.appendPtr == 0)) { nodeWdPtr->frameError = false; }
+   if ((FrameFlag == FRAME_START) || (FrameFlag == FRAME_CENTER)) {
+     // 写入数据
+     nodeWdPtr->nodeContent.length += length;
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.h b/elegoo/extras/ai_camera/module/camera/video_list.h
+index 93d9d1f..248bbd5 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.h
++++ b/elegoo/extras/ai_camera/module/camera/video_list.h
+@@ -21,7 +21,7 @@ extern "C" {
+ }
+ 
+ #define LINK_LIST_LENGTH (4)
+-#define SIZE_OF_FRAME (100*1024)
++#define SIZE_OF_FRAME (512*1024)
+ 
+ typedef enum {
+   FRAME_START = 0,  // 数据帧的开始标志
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
+index cebd18c..40f4cf1 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.cpp
+@@ -411,7 +411,7 @@ void RtcStreamer::videoSendThread() {
+     // 设置不变的视频参数
+     video_info.data_type = VIDEO_DATA_TYPE_H264;
+     video_info.stream_type = VIDEO_STREAM_HIGH;
+-    video_info.frame_rate = 25;
++    video_info.frame_rate = video_frame_rate_;
+     video_info.rotation = VIDEO_ORIENTATION_0;
+ 
+     
+@@ -423,6 +423,7 @@ void RtcStreamer::videoSendThread() {
+         auto frame_start_time = std::chrono::steady_clock::now();
+         
+         // 获取H264帧数据
++        frame_length = 1024 * 1024;
+         if (!frameCallback_(frame_buffer, &frame_length)) {
+             std::cerr << "Failed to get frame data" << std::endl;
+             std::this_thread::sleep_for(std::chrono::milliseconds(20));
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+index eb0dcdb..786a6b6 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/rtc_streamer.h
+@@ -30,7 +30,7 @@
+ #define DEFAULT_SEND_VIDEO_BASENAME "send_video"
+ #define DEFAULT_RECV_AUDIO_BASENAME "recv_audio"
+ #define DEFAULT_RECV_VIDEO_BASENAME "recv_video"
+-#define DEFAULT_SEND_VIDEO_FRAME_RATE (20)
++#define DEFAULT_SEND_VIDEO_FRAME_RATE (30)
+ #define DEFAULT_BANDWIDTH_ESTIMATE_MIN_BITRATE (10 * 1000)
+ #define DEFAULT_BANDWIDTH_ESTIMATE_MAX_BITRATE (1000* 1000)
+ #define DEFAULT_BANDWIDTH_ESTIMATE_START_BITRATE (500000)
+@@ -97,9 +97,9 @@ private:
+     agora_rtc_event_handler_t event_handler{0};
+ 
+     // 视频参数
+-    const int video_frame_rate_ = 20; // fps
+-    const int video_width_ = 640;    // 视频宽度
+-    const int video_height_ = 360;    // 视频高度
++    const int video_frame_rate_ = 30; // fps
++    const int video_width_ = 1280;    // 视频宽度
++    const int video_height_ = 720;    // 视频高度
+ };
+ 
+ #endif 
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
+index fae5544..e7a22bc 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.cpp
+@@ -103,6 +103,7 @@ void RtspStreamer::VideoStreamerThread() {
+   xop::AVFrame videoFrame = {0};
+   SPDLOG_INFO("sessionId_ : {} videoFrame init: size {}, timestamp {}", sessionId_, frame_len_, videoFrame.timestamp);
+   while (this->is_push_frame_alive_ && this->is_rtsp_server_alive_) {
++    frame_len_ = RTSP_FRAME_MAX_SIZE;
+     if (!this->get_frame_callback_(frame_buf_, &frame_len_)) {
+       xop::Timer::sleep(20);
+       continue;
+diff --git a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
+index 7be068c..3bb7675 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/rtsp_streamer.h
+@@ -23,7 +23,7 @@
+ 
+ namespace znp {
+ 
+-#define RTSP_FRAME_MAX_SIZE (300*1024)
++#define RTSP_FRAME_MAX_SIZE (512*1024)
+ #define RTSP_PORT 554
+ class RtspStreamer {
+   using GetFarmeCallBack = std::function<bool(unsigned char *, int *)>;
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+index 5ec0eb3..b816fb6 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.cpp
+@@ -37,6 +37,7 @@ void VideoStreamer::stop() {
+     remove_all_client();
+     if (running_) {
+         running_ = false;
++        frame_cv_.notify_all();
+     }
+     usleep(100*1000);
+     if (server_fd != -1) {
+@@ -124,9 +125,12 @@ void VideoStreamer::run_server() {
+ }
+ 
+ void VideoStreamer::handle_client(int client_fd) {
+-    static int retry_times = 0;
++    struct timeval timeout = {3, 0};
++    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    int retry_times = 0;
+     char buffer[4096];
+-    ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer));
++    ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer) - 1);
+     if (bytes_read > 0) {
+         buffer[bytes_read] = '\0';
+         std::string request(buffer);
+@@ -140,7 +144,7 @@ void VideoStreamer::handle_client(int client_fd) {
+                 "Access-Control-Allow-Headers: Content-Type\r\n"
+                 "Content-Length: 0\r\n"
+                 "\r\n";
+-            send(client_fd, preflight_response, strlen(preflight_response), 0);
++            send(client_fd, preflight_response, strlen(preflight_response), MSG_NOSIGNAL);
+             close(client_fd);
+             remove_client(client_fd);
+             return;
+@@ -151,7 +155,7 @@ void VideoStreamer::handle_client(int client_fd) {
+             "Content-Type: multipart/x-mixed-replace; boundary=--frame_boundary\r\n"
+             "Connection: keep-alive\r\n"
+             "\r\n";
+-        if (send(client_fd, response, strlen(response), 0) < 0) {
++        if (send(client_fd, response, strlen(response), MSG_NOSIGNAL) < 0) {
+             SPDLOG_ERROR("Failed to send header\n");
+             close(client_fd);
+             remove_client(client_fd);
+@@ -165,18 +169,19 @@ void VideoStreamer::handle_client(int client_fd) {
+     }
+     const std::string boundary = "\r\n--frame_boundary\r\nContent-Type: image/jpeg\r\nContent-Length: ";
+     std::vector<unsigned char> local_buffer(FRAME_BUFFER_SIZE);
++    uint64_t last_sequence = 0;
+ 
+     while (running_) {
+         try {
+             std::unique_lock<std::mutex> lock(frame_mutex_);
+-            frame_cv_.wait(lock, [this] { return !running_ || has_new_frame_; });
++            frame_cv_.wait(lock, [this, &last_sequence] { return !running_ || frame_sequence_ != last_sequence; });
+             if (!running_) break;
+ 
+             // Copy frame data to local buffer
+             int size = frame_size_;
+             if (size > 0 && size <= FRAME_BUFFER_SIZE) {
+                 memcpy(local_buffer.data(), frame_buffer_, size);
+-                has_new_frame_ = false;
++                last_sequence = frame_sequence_;
+                 lock.unlock();
+             } else {
+                 lock.unlock();
+@@ -187,7 +192,7 @@ void VideoStreamer::handle_client(int client_fd) {
+             // Build and send frame header
+             char header[256];
+             snprintf(header, sizeof(header), "%s%d\r\n\r\n", boundary.c_str(), size);
+-            if (send(client_fd, header, strlen(header), 0) < 0) {
++            if (send(client_fd, header, strlen(header), MSG_NOSIGNAL) < 0) {
+                 int error_code = errno;
+                 SPDLOG_ERROR("Failed to send header: {} (Error code: {})", strerror(error_code), error_code);
+                 retry_times++;
+@@ -201,8 +206,8 @@ void VideoStreamer::handle_client(int client_fd) {
+             // Send frame data with loop for reliability
+             ssize_t total_sent = 0;
+             while (total_sent < size) {
+-                ssize_t sent = send(client_fd, local_buffer.data() + total_sent, size - total_sent, 0);
+-                if (sent < 0) {
++                ssize_t sent = send(client_fd, local_buffer.data() + total_sent, size - total_sent, MSG_NOSIGNAL);
++                if (sent <= 0) {
+                     int error_code = errno;
+                     SPDLOG_ERROR("Failed to send header: {} (Error code: {})", strerror(error_code), error_code);
+                     break;
+@@ -225,15 +230,17 @@ void VideoStreamer::handle_client(int client_fd) {
+ }
+ 
+ void VideoStreamer::capture_loop() {
++    std::vector<unsigned char> capture_buffer(FRAME_BUFFER_SIZE);
+     const std::chrono::milliseconds frame_interval(1000 / FPS);  // ~66.67ms
+     while (running_) {
+-        int size = 0;
+-        if (get_frame_callback_(frame_buffer_, &size)) {
++        int size = FRAME_BUFFER_SIZE;
++        if (get_frame_callback_(capture_buffer.data(), &size)) {
+             if (size > 0 && size <= FRAME_BUFFER_SIZE) {
+                 {
+                     std::lock_guard<std::mutex> lock(frame_mutex_);
++                    memcpy(frame_buffer_, capture_buffer.data(), size);
+                     frame_size_ = size;
+-                    has_new_frame_ = true;
++                    ++frame_sequence_;
+                 }
+                 frame_cv_.notify_all();
+             } else {
+diff --git a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+index 6da5886..06186f4 100644
+--- a/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
++++ b/elegoo/extras/ai_camera/module/video_stream/video_streamer.h
+@@ -3,6 +3,7 @@
+ #include <iostream>
+ #include <thread>
+ #include <atomic>
++#include <cstdint>
+ #include <functional>
+ #include <vector>
+ #include <mutex>
+@@ -14,9 +15,9 @@
+ #include <cstring>
+ #include "spdlog/spdlog.h"
+ 
+-#define VSTREAM_FRAME_MAX_SIZE (300*1024)
++#define VSTREAM_FRAME_MAX_SIZE (512*1024)
+ #define VSTREAM_PORT 8080
+-#define VSTREAM_FPS 15
++#define VSTREAM_FPS 30
+ #define VSTREAM_MAX_CLIENT 4
+ 
+ namespace znp {
+@@ -42,7 +43,7 @@ private:
+     void remove_all_client();
+ 
+     int port_;
+-    int server_fd;
++    int server_fd{-1};
+     GetFrameCallback get_frame_callback_;
+     std::atomic<bool> running_;
+     // std::shared_ptr<std::thread> server_thread_;
+@@ -55,10 +56,10 @@ private:
+ 
+     // Frame buffer and synchronization
+     unsigned char* frame_buffer_;
+-    int frame_size_;
++    int frame_size_{0};
+     std::mutex frame_mutex_;
+     std::condition_variable frame_cv_;
+-    bool has_new_frame_;
++    uint64_t frame_sequence_{0};
+ };
+ 
+ 

@@ -1,0 +1,83 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+index 2081ec4..fc8ad68 100644
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -60,7 +60,7 @@ AICamera<CameraT>::AICamera(hv::EventLoop *loop)
+ template <typename CameraT>
+ AICamera<CameraT>::~AICamera() {
+     SPDLOG_INFO("time_id: {}", time_id);
+-    loop_->killTimer(time_id);
++    if (loop_ && time_id) loop_->killTimer(time_id);
+     if (rtc_streamer_) rtc_streamer_.reset();
+     if (video_streamer_) video_streamer_.reset();
+     if (pic_buf_) {
+@@ -89,6 +89,10 @@ void AICamera<CameraT>::Start()
+     try
+     {
+         SPDLOG_INFO("AICamera 打开");
++        if (camera_) {
++            camera_->Start();
++        }
++        if (!camera_ || !camera_->IsReady()) return;
+         if (this->loop_)
+         {
+             time_id = this->loop_->setInterval(
+@@ -96,9 +100,6 @@ void AICamera<CameraT>::Start()
+                 std::bind(&AICamera::TimerHandle, this, std::placeholders::_1));
+                 SPDLOG_INFO("time_id: {}", time_id);
+         }
+-        if (camera_) {
+-            camera_->Start();
+-        }
+         if (video_streamer_) {
+             video_streamer_->start();
+         }
+diff --git a/elegoo/extras/ai_camera/module/control.cpp b/elegoo/extras/ai_camera/module/control.cpp
+index 3b81e22..24b7764 100644
+--- a/elegoo/extras/ai_camera/module/control.cpp
++++ b/elegoo/extras/ai_camera/module/control.cpp
+@@ -40,6 +40,9 @@ Control::~Control() {
+ void Control::Start() {
+   std::lock_guard<std::mutex> lock(camera_mutex_);
+   if (isCameraDevice) return;
++  const auto now = std::chrono::steady_clock::now();
++  if (now < next_camera_retry_) return;
++  next_camera_retry_ = now + std::chrono::seconds(5);
+ 
+   ai_camera_ = std::make_shared<znp::AICamera<znp::UvcCamera>>(timer_loop_.get());
+ 
+@@ -65,6 +68,10 @@ void Control::Start() {
+       json response;
+       MessageCameraInsert(response);
+       server_socket_->setCameraPresence(true, MessageParseString(response));
++    } else {
++      camera_handler_ = nullptr;
++      ai_camera_.reset();
++      SPDLOG_WARN("Camera initialization failed; retry in 5 seconds");
+     }
+   }
+ }
+diff --git a/elegoo/extras/ai_camera/module/control.h b/elegoo/extras/ai_camera/module/control.h
+index 4a5faaf..2c435e9 100644
+--- a/elegoo/extras/ai_camera/module/control.h
++++ b/elegoo/extras/ai_camera/module/control.h
+@@ -12,6 +12,7 @@
+ 
+ #include <iostream>
+ #include <mutex>
++#include <chrono>
+ 
+ #include "camera_base.h"
+ // #include "communicator.h"
+@@ -43,6 +44,7 @@ using Handler = std::function<void(json&, json&)>;
+ 
+  private:
+   std::mutex camera_mutex_;
++  std::chrono::steady_clock::time_point next_camera_retry_{};
+  std::atomic<bool> isCameraDevice{false};    // 摄像头设备文件是否存在 true: 存在; false: 不存在
+   std::string socket_path_;
+   Handler camera_handler_;  // 摄像头处理外部命令回调函数指针

@@ -1,0 +1,43 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+index 0e15599..ab3fb33 100644
+--- a/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
++++ b/elegoo/extras/ai_camera/module/camera/uvc_v4l2.cpp
+@@ -1,3 +1,4 @@
++#include <poll.h>
+ /***************************************************************************** 
+  * @Author       : Jack
+  * @Date         : 2024-10-31 21:52:39
+@@ -368,6 +369,9 @@ void V4L2::GetFramesThread() {
+   int ret = 0;
+   struct v4l2_buffer buf;
+   while (this->isAlive_) {
++    struct pollfd ready = {this->fd_, POLLIN, 0};
++    if (poll(&ready, 1, 100) <= 0) continue;
++    if (!(ready.revents & POLLIN)) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+     memset(&buf, 0, sizeof(buf));
+     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+     buf.memory = V4L2_MEMORY_MMAP;
+@@ -390,7 +394,6 @@ void V4L2::GetFramesThread() {
+         continue;
+       }
+     }
+-    std::this_thread::sleep_for(std::chrono::milliseconds(1000/fps_));
+   }
+   SPDLOG_INFO("GetFramesThread Over!");
+ }
+diff --git a/elegoo/extras/ai_camera/module/camera/video_list.cpp b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+index e002d22..89c20e9 100644
+--- a/elegoo/extras/ai_camera/module/camera/video_list.cpp
++++ b/elegoo/extras/ai_camera/module/camera/video_list.cpp
+@@ -157,6 +157,7 @@ int VideoList::AppendWriteNode(unsigned char *pBuf, int length,
+ 
+     // 指向下一个节点，并且将其清零
+     nodeWdPtr = nodeWdPtr->next;
++    if (nodeWdPtr == nodeHDMIPtr) nodeHDMIPtr = nodeHDMIPtr->next;
+     memset(nodeWdPtr->nodeContent.buf, 0, nodeWdPtr->nodeContent.length);
+     nodeWdPtr->nodeContent.length = 0;
+     nodeWdPtr->nodeContent.appendPtr = 0;

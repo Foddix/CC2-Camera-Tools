@@ -1,0 +1,78 @@
+CC2 Camera Tools - source changes for ELEGOO CentauriCarbon2
+Copyright (c) 2024-2025 by ELEGOO. Changes made 2026-12-10, prepared 2026-12-12.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/comm/server_socket.cpp b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+index c4c74ff..25e3581 100644
+--- a/elegoo/extras/ai_camera/module/comm/server_socket.cpp
++++ b/elegoo/extras/ai_camera/module/comm/server_socket.cpp
+@@ -16,8 +16,12 @@ namespace znp {
+ 
+ bool ClientConnection::send(const std::string& message) {
+     SPDLOG_INFO("send: {}", message);
+-    ssize_t bytes_sent = ::send(m_sockfd, message.c_str(), message.size(), 0);
+-    return bytes_sent == static_cast<ssize_t>(message.size());
++    ssize_t bytes_sent = ::send(m_sockfd, message.c_str(), message.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (bytes_sent != static_cast<ssize_t>(message.size())) {
++        ::shutdown(m_sockfd, SHUT_RDWR);
++        return false;
++    }
++    return true;
+ }
+ 
+ bool ClientConnection::receive(std::string& message) {
+@@ -80,22 +84,26 @@ void ServerSocket::acceptConnection(std::shared_ptr<ClientConnection> &m_client_
+         throw std::runtime_error("Accept failed");
+     }
+ 
++    std::lock_guard<std::mutex> lock(clients_mutex_);
+     m_client_connection = std::make_shared<ClientConnection>(new_fd);
++    if (camera_ready_) m_client_connection->send(camera_presence_message_);
+ }
+ 
+ bool ServerSocket::sendMsg(const std::string& message) {
+-    if (!m0_client_connection && !m1_client_connection) {
+-        SPDLOG_ERROR("No client_connection!");
+-        return false;
+-    }
+-    
+-    if (m0_client_connection) {
+-        m0_client_connection->send(message);
+-    }
+-    if (m1_client_connection) {
+-        m1_client_connection->send(message);
+-    }
+-    return true;
++    std::lock_guard<std::mutex> lock(clients_mutex_);
++    bool sent = false;
++    if (m0_client_connection) sent = m0_client_connection->send(message) || sent;
++    if (m1_client_connection) sent = m1_client_connection->send(message) || sent;
++    return sent;
++}
++
++void ServerSocket::setCameraPresence(bool ready, const std::string& message) {
++    std::lock_guard<std::mutex> lock(clients_mutex_);
++    if (camera_ready_ == ready) return;
++    camera_ready_ = ready;
++    camera_presence_message_ = ready ? message : std::string();
++    if (m0_client_connection) m0_client_connection->send(message);
++    if (m1_client_connection) m1_client_connection->send(message);
+ }
+ 
+ void ServerSocket::serverLoop0() {
+@@ -113,6 +121,7 @@ void ServerSocket::serverLoop0() {
+                     break;
+                 }
+             }
++            std::lock_guard<std::mutex> lock(clients_mutex_);
+             m0_client_connection.reset();
+         }
+     }
+@@ -133,6 +142,7 @@ void ServerSocket::serverLoop1() {
+                     break;
+                 }
+             }
++            std::lock_guard<std::mutex> lock(clients_mutex_);
+             m1_client_connection.reset();
+         }
+     }
