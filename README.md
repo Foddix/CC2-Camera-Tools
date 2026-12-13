@@ -1,10 +1,15 @@
 # CC2 Camera Tools
 
-**CC2 TimeLapse Offload V4.1 · Experimental · ELEGOO Centauri Carbon 2**
+**CC2 TimeLapse Offload V4.2 · Alpha 1 · ELEGOO Centauri Carbon 2**
+
+> [!WARNING]
+> **Unstable pre-release.** Hardware validation is waiting for CC2 Control. Use this version for offline evaluation only. Keep the default `audit` mode. The optional `safe` setting can permanently delete JPEGs. Read the [storage risks](docs/storage.md#known-risk-when-a-job-name-is-reused) before testing.
 
 The camera service captures JPEGs on the printer. A Linux worker picks them up, encodes the MP4 on another machine and returns a verified copy. V4.1 queues a completed capture automatically, even when the printer never sends `composite_video`. The project also includes the 720p live-view changes that preceded offload.
 
-**Review status, 12 December 2026.** A previous temporary build completed one documented print on Community Firmware with worker 1.3. The sanitized build here has only been checked offline. Official firmware `02.02.00.03` has no verified deployment path in this project. There is no firmware image, automatic installer or device access in the build and test commands.
+**V4.2 adds storage management.** The camera and helper check available space before writing. The worker can recover interrupted uploads and confirm an MP4 backup. By default the maintenance pass counts eligible JPEGs without deleting them.
+
+**Validation, 13 December 2026.** All 38 offline tests passed and the ARM camera and helper built successfully. No V4.2 print has been validated on hardware. Official firmware `02.02.00.03` has no verified deployment path in this project. The release includes source code only.
 
 ## What to review first
 
@@ -38,7 +43,7 @@ See [build prerequisites](docs/installation.md#build-on-linux) for the ARM toolc
 ## Limits that matter
 
 - Keep MJPEG on a trusted network. The listener has no authentication. Device logs can disclose requests, names and identifiers.
-- Use only one worker. Jobs and frames persist and can exhaust storage. There is no automatic on-printer encoding fallback.
+- Use one worker and a unique data directory per printer and queue. After a queue reset, start with a fresh directory. Jobs, MP4s and host files may accumulate. There is no automatic on-printer encoding fallback.
 - The review build blanks upstream credential defaults and declines the external AI detection request. RTC and cloud features need separate review.
 - A successful build establishes link compatibility against the pinned libraries. It cannot certify a printer firmware or recover a device.
 

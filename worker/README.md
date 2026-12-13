@@ -1,4 +1,7 @@
-# CC2 TimeLapse Offload worker
+# CC2 TimeLapse Offload worker (V4.2 alpha 1)
+
+> [!WARNING]
+> Use a separate data directory for each printer and start fresh after a queue reset. Reusing a job name can cause an old video to be uploaded for a new capture. Keep the camera in audit mode. See [storage risks](../docs/storage.md#known-risk-when-a-job-name-is-reused).
 
 This Linux process polls the printer queue, converts JPEGs to an MP4 on the host and uploads the result through the matching helper. **Starting it changes remote job state and can write video files to the printer.** The offline tests below use temporary directories and synthetic data.
 
@@ -43,7 +46,7 @@ The example uses Docker Compose v2 with Linux containers. The Dockerfile install
 - Each numeric JPEG contributes one frame. A supplied final JPEG adds one frame and 89 repeats. If the manifest declares no final image and the image is absent, the last numeric JPEG gets 90 additional frames. A promised but missing final image interrupts the job.
 - FFmpeg writes 1280 × 720 H.264 Baseline level 3.1 at 30 fps with `yuv420p`, CRF 18 and fast start. ffprobe verifies codec, dimensions, average frame rate, pixel format and decoded frame count. The MP4 is copied locally before `upload`. The response must confirm completion, byte count and SHA-256. Progress updates are best effort.
 - Limits are 8 MiB per JPEG, 6 GiB per tar and extracted total, and 1 GiB per MP4. The archive size check runs **after download**. Keep extra disk space for temporary files, retained frames and two video copies. Monitor usage or impose a filesystem quota.
-- `data/processing/<id>/` retains frames, sequence and metadata. `data/completed/<id>/video.mp4` alone does not prove a successful upload. Check `result.json` and the remote state too. The worker issues no remote deletion request. There is no automatic local cleanup.
+- `data/processing/<id>/` retains frames, sequence and metadata. `data/completed/<id>/video.mp4` alone does not prove a successful upload. Check `result.json` and the remote state too. The worker sends a verified backup receipt; the camera may reclaim only eligible JPEGs in explicitly enabled safe mode. A durable candidate allows retries without re-encoding. There is no automatic local cleanup.
 
 ## Stop, remove or roll back
 
@@ -53,4 +56,4 @@ For rollback, stop the worker, preserve the current data and configuration, and 
 
 ## Review changes
 
-The recovered V4.1 encoding settings, polling and protocol are preserved. This review copy replaces the fixed SSH destination with a required environment setting, moves startup I/O out of module import, rejects non-string job IDs and mismatched claims, and limits operational log details. The Docker build context includes only the worker script and Dockerfile. The Compose file and environment template are new deployment examples. Validate the container, SSH restrictions and device integration separately before use.
+V4.2 retains the V4.1 encoding settings and extends the [protocol](../docs/protocol.md) with backup receipts, status queries and recovery of interrupted uploads. The Docker build context includes only the worker script and Dockerfile. Validate the container, SSH restrictions and device integration separately before use.

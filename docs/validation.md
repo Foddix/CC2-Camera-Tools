@@ -1,6 +1,18 @@
 # Validation record
 
-## Offline review on 12 December 2026
+## V4.2 alpha 1 · 13 December 2026
+
+**38 tests passed, zero skipped. Hardware validation is pending CC2 Control.** Both CI jobs ran on Ubuntu 24.04. All six patches applied, and the camera and helper cross-built as 32-bit ARM EABI5 executables. Neither executable was installed on a printer.
+
+| Offline suite | Result | Coverage |
+| --- | --- | --- |
+| [Storage policy](../tests/test_storage_policy.py) | 4 passed | Space thresholds, reserve calculations, inode pressure and filesystem query failure |
+| [Helper and queue](../tests/test_helper.py) | 17 passed | Backup receipts, notification requirements, FIFO order, hard links, interrupted removal, lock contention, upload recovery and a synthetic FFmpeg round trip |
+| [Worker](../tests/test_worker.py) | 17 passed | Candidate reuse, lost upload responses, backup integrity, archive validation and real synthetic media encoding |
+
+These are offline simulations and builds. They do not establish controller behavior when a capture is refused, hard-link accounting on the actual device, recovery from real power loss, long-print reliability, rollback or firmware compatibility. Keep storage maintenance in audit mode and review the [job identity limitation](storage.md#known-risk-when-a-job-name-is-reused).
+
+## V4.1 historical offline review on 12 December 2026
 
 **25 tests passed, zero skipped** in the complete run. The native tests used Ubuntu 24.04 under WSL, Python 3.12.3, a host GCC 13 C++ compiler, OpenSSL 3 development files and FFmpeg/ffprobe 5.1.9 from the locally available worker environment. The test device was a temporary directory. No SSH session, camera executable or real print was started.
 
@@ -27,7 +39,7 @@ Reproduce using the [Linux instructions](installation.md#build-on-linux). If `CC
 
 Historical ARM camera SHA-256 was `531a192bed9b93e85e10993d6b2f33a771034ea1bc747a73ce12ff10b53b09a8`. The review camera built locally with SHA-256 `af286f03d78de9aa41482a421435f7ed403d253fcd8cc1c793162b69a5c2805b`. This is a changed build. The helper matched the historical SHA-256 `afaca6761d62293d4c1648f02e997cc5bf60c5394b87e7f06bb9213fb6cf2ccd`. Build paths and toolchain differences can change hashes. No executables are distributed.
 
-## Open tests before a release
+## Open tests before a stable release
 
 - Verify host-key pinning and forced-command enforcement on a specific lab firmware. Test interrupted uploads, power loss and a PC that stays offline across a print. The native tests simulate state transitions without an SSH transport.
 - Measure USB negotiation, sustained frame rate, memory and disk usage, simultaneous clients and long prints. Exercise incomplete and cancelled captures.

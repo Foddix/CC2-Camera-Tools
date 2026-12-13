@@ -14,6 +14,7 @@ SERIES = (
     "03-integration.patch",
     "04-auto-offload.patch",
     "05-review.patch",
+    "06-storage.patch",
 )
 LINKS = {
     "curl/bin/arm/libcurl.so": "libcurl.so.4.4.0",

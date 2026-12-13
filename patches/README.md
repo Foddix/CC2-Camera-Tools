@@ -11,10 +11,11 @@ Use [prepare.py](../scripts/prepare.py) from a checkout of this repository. It c
 | [03](03-integration.patch) | V4 immediately before V4.1 | Explicit submission, monitoring and hard-linked frame protection |
 | [04](04-auto-offload.patch) | Recovered V4.1 tree | Release the JPEG lock before queueing after successful finalization. Retain the explicit command. |
 | [05](05-review.patch) | Review-only change | Reject external inference before acquiring or sending a frame with blank credentials |
+| [06](06-storage.patch) | V4.2 alpha 1, 13 December 2026 | Capture reserve, backup receipt and bounded FIFO frame reclamation in audit mode by default |
 
 ## Inspect an intermediate state
 
-`--through 0` stops after preparation. Values 1 to 5 stop after the corresponding patch. Use a fresh output directory for each comparison. Only the complete review series is intended for the build script.
+`--through 0` stops after preparation. Values 1 to 6 stop after the corresponding patch. Use a fresh output directory for each comparison. Only the complete review series is intended for the build script.
 
 The [16 historical patches](history/) are an alternative to **01 only**. They record intermediate work including changes superseded later. The files are incremental. Do not combine them with 01. To compare the two paths from the repository root, use a separate Linux temporary directory.
 

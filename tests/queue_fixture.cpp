@@ -18,6 +18,10 @@ int main(int argc, char **argv) {
         std::cout << job.id << std::endl;
         return 0;
     }
+    if (action == "gc" || action == "audit" || action == "gc-one") {
+        std::cout << znp::OffloadQueue::ReclaimCompletedFrames(action == "audit", action == "gc-one" ? 1 : 128, false) << std::endl;
+        return 0;
+    }
     if (action == "notify") {
         return znp::OffloadQueue::MarkNotified(argv[2]) ? 0 : 1;
     }

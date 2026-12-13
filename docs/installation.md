@@ -18,7 +18,7 @@ python3 -B scripts/prepare.py "$UPSTREAM" "$work/src"
 CC2_SOURCE="$work/src" python3 -B -m unittest discover -s tests -v
 ```
 
-Preparation reads the pinned commit regardless of the checked-out branch. It exports the camera sources, license and support libraries, replaces 13 string defaults with empty values, blocks the upstream RTC sample target and reconstructs the four ARM library symlinks. It then applies [the five patches](../patches/README.md). Never redistribute the export or build all the vendor examples.
+Preparation reads the pinned commit regardless of the checked-out branch. It exports the camera sources, license and support libraries, replaces 13 string defaults with empty values, blocks the upstream RTC sample target and reconstructs the four ARM library symlinks. It then applies [the six patches](../patches/README.md). Never redistribute the export or build all the vendor examples.
 
 ### Cross-toolchain
 
@@ -35,6 +35,9 @@ The two local outputs are `$work/arm/camera/ai_camera` and `$work/arm/cc2-offloa
 The target must already provide the matching loader and libraries. Check the actual ELF requirements locally. The tested build needs the ARM hard-float loader, libhv, Agora RTC, curl, OpenSSL 1.1, libjpeg, FFmpeg and the platform C/C++ runtime. The helper also needs `/bin/tar` and libcrypto. Never overwrite system libraries to make the executable start.
 
 ## Experimental device setup
+
+> [!WARNING]
+> The following procedure records the earlier V4.1 test environment. V4.2 is an unvalidated alpha. Wait for CC2 Control hardware checks before any deployment. Keep JPEG cleanup disabled and read the [storage guide](storage.md) first.
 
 Use only a compatible, idle test printer with an independent recovery route. **Stop if the firmware, service manager, ownership, loader or maintenance access differs.** Do not flash, downgrade, enable remote access or change boot scripts for this workflow. The stock update reported in the [matrix](validation.md) does not meet the known prerequisites.
 

@@ -191,6 +191,59 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse((completed / "result.json").exists())
         self.assertTrue((worker.PROCESSING / JOB_ID / "job.json").exists())
 
+    def test_retry_uses_durable_candidate_without_reencoding(self):
+        destination = worker.COMPLETED / JOB_ID
+        with patch.object(worker, "remote", return_value=JOB), \
+                patch.object(worker, "fetch_frames", return_value=self.frames), \
+                patch.object(worker, "encode", return_value=self.video), \
+                patch.object(worker, "upload", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                worker.process_job(JOB)
+        candidate = worker.candidate_details(destination)
+        self.assertIsNotNone(candidate)
+        result = dict(id=JOB_ID, state="completed", sha256=candidate["sha256"],
+                      video_size=candidate["video_size"])
+        with patch.object(worker, "remote", side_effect=[JOB, result, {"ok": True}]) as remote, \
+                patch.object(worker, "encode") as encode, \
+                patch.object(worker, "fetch_frames") as fetch, \
+                patch.object(worker, "upload") as upload:
+            worker.process_job(JOB)
+            encode.assert_not_called()
+            fetch.assert_not_called()
+            upload.assert_not_called()
+            self.assertEqual(remote.call_args_list[1].args,
+                             ("recover_upload", JOB_ID, str(candidate["video_size"]), candidate["sha256"]))
+        self.assertTrue((destination / "backup-ack.json").is_file())
+
+    def test_backup_recovery_after_lost_upload_response(self):
+        destination = worker.COMPLETED / JOB_ID
+        destination.mkdir()
+        payload = self.video.read_bytes()
+        (destination / "video.mp4").write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        result = dict(id=JOB_ID, state="completed", sha256=digest, video_size=len(payload))
+        with patch.object(worker, "remote", side_effect=[TimeoutError, result, {"ok": True}]) as remote:
+            with self.assertRaises(TimeoutError):
+                worker.acknowledge_backup(destination)
+            self.assertFalse((destination / "backup-ack.json").exists())
+            worker.reconcile_backups()
+            self.assertEqual(remote.call_args_list[-1].args,
+                             ("ack_backup", JOB_ID, str(len(payload)), digest))
+        self.assertTrue((destination / "result.json").is_file())
+        self.assertTrue((destination / "backup-ack.json").is_file())
+
+    def test_backup_receipt_requires_matching_local_file(self):
+        destination = worker.COMPLETED / JOB_ID
+        destination.mkdir()
+        (destination / "video.mp4").write_bytes(b"corrupted")
+        (destination / "result.json").write_text(json.dumps(
+            dict(id=JOB_ID, state="completed", sha256="0" * 64, video_size=9)))
+        with patch.object(worker, "remote") as remote:
+            with self.assertRaisesRegex(RuntimeError, "no longer matches"):
+                worker.acknowledge_backup(destination)
+            remote.assert_not_called()
+        self.assertFalse((destination / "backup-ack.json").exists())
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
                          "FFmpeg and ffprobe required")
     def test_real_encoding_with_and_without_parked_frame(self):

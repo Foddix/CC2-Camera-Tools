@@ -34,6 +34,9 @@ A job ID is the lowercase 64-digit SHA-256 of the capture directory name. A dupl
 | Request | Effect |
 | --- | --- |
 | `list` | Return valid unnotified records ordered by ID. This order does not encode creation time. |
+| `status ID` | Read a job by ID even after notification (V4.2). |
+| `recover_upload ID BYTES SHA256` | Verify an existing matching MP4 and finish interrupted metadata publication without a second copy (V4.2). |
+| `ack_backup ID BYTES SHA256` | Persist a matching completed-result receipt (V4.2). |
 | `claim ID` | Move pending to processing, or return an existing processing record. |
 | `fetch ID` | Stream an uncompressed tar from the protected frame directory of a processing job. |
 | `progress ID PERCENT` | Record a finite value between 0 and 100 without decreasing the current value. |
@@ -48,6 +51,6 @@ The published MP4 has mode `0644`. Anyone able to traverse the video directory c
 ## Recovery limits
 
 - A worker uses a local lock and reports 5, 20, 30, 75 and 85 percent on a best-effort basis. Polling is every five seconds when idle. Retrying a failed attempt takes at least 60 seconds in the same process. Restarting clears the retry timer. A second host can claim an in-progress job.
-- An interrupted job can download and encode again from the beginning. An existing, different MP4 blocks publication. Reconcile the printer copy with the local hash before any manual recovery.
+- V4.2 reuses a durable, matching local candidate after interrupted upload; earlier failures can still require download and encoding. An existing, different MP4 blocks publication. Reconcile the printer copy with the local hash before any manual recovery.
 - The camera emits composition events on its own polling cycle. Terminal jobs get a `notified` marker after the event is accepted by a socket. A missing event, duplicate event or lost acknowledgement is possible. `list` hides notified jobs.
-- Neither side implements retention or a disk quota. Preserve the output, original frames and metadata until an operator has verified both copies. See [worker behavior](../worker/README.md) and [camera edge cases](camera-changes.md).
+- V4.2 adds reserve checks and opt-in receipt-gated printer JPEG retention; see [storage policy](storage.md). Host storage remains unbounded. Preserve the output, original frames and metadata until an operator has verified both copies. See [worker behavior](../worker/README.md) and [camera edge cases](camera-changes.md).

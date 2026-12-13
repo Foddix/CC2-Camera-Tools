@@ -19,6 +19,9 @@ data/
 cc2-timelapse-queue/
 job.json
 result.json
+candidate.json
+backup-ack.json
+backup_ack
 logs/
 incoming/
 processing/

@@ -2,6 +2,8 @@
 
 ## Recovered materials
 
+V4.2 alpha 1 adds [patch 06](../patches/06-storage.patch), helper and worker protocol changes, tests and a CI workflow on 13 December 2026. The patch extends the GPLv3 camera code under the same license. The counts and recovery history below describe the V4.1 baseline.
+
 The camera working branch was `custom-camera-720p`. Its Git base is [elegooofficial/CentauriCarbon2, 5a2ea7fc03e707552701b1a69f463699cbd39230](https://github.com/elegooofficial/CentauriCarbon2/commit/5a2ea7fc03e707552701b1a69f463699cbd39230). The working tree, archived pre-V4, pre-integration and pre-V4.1 camera directories, the separate V4 source backup and 16 earlier cumulative diffs were compared locally. The V4 backup matched the camera implementation in the pre-V4.1 archive. Checkpoint 16 and the pre-V4 diff were identical. The untracked offload queue pair was added explicitly. No original repository was changed.
 
 The [camera inventory](camera-changes.md) counts the original delta. New queue files add 823 lines to the original 985 additions and 358 removals. The export restores a missing ELEGOO copyright header in `ai_camera.h`, reducing removals by nine lines. Relative to the scrubbed baseline, the first four patches total 1,808 additions and 349 removals. Patch 05 adds five lines to disable an external request. The four ARM link repairs are handled separately by the preparation script.

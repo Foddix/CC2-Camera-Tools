@@ -1,0 +1,283 @@
+CC2 Camera Tools - V4.2 experimental storage protection, 2026-12-13.
+GPL version 3. See LICENSE and docs/provenance.md.
+
+diff --git a/elegoo/extras/ai_camera/module/offload/storage_policy.h b/elegoo/extras/ai_camera/module/offload/storage_policy.h
+new file mode 100644
+--- /dev/null
++++ b/elegoo/extras/ai_camera/module/offload/storage_policy.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include <sys/statvfs.h>
++#include <cstdint>
++#include <algorithm>
++#include <string>
++
++namespace znp {
++namespace storage {
++constexpr uint64_t MiB = 1024ULL * 1024ULL;
++struct Space {
++    long double total;
++    long double free;
++    bool inodes_ok;
++};
++inline bool ReadSpace(const std::string& path, Space& out) {
++    struct statvfs s {};
++    if (statvfs(path.c_str(), &s) != 0 || !s.f_blocks || !s.f_frsize ||
++        s.f_bavail > s.f_blocks) return false;
++    out = {static_cast<long double>(s.f_blocks) * s.f_frsize,
++           static_cast<long double>(s.f_bavail) * s.f_frsize,
++           !s.f_files || s.f_favail > 16};
++    return true;
++}
++inline long double Reserve(const Space& s) {
++    return std::max(64.0L * MiB, std::min(256.0L * MiB, s.total / 10));
++}
++inline bool CanWrite(const Space& s, uint64_t bytes) {
++    if (s.total <= 0 || s.free < 0 || s.free > s.total || !s.inodes_ok)
++        return false;
++    const long double remaining = s.free - bytes;
++    return remaining >= Reserve(s) && remaining >= s.total / 10;
++}
++inline bool CanWrite(const std::string& path, uint64_t bytes) {
++    Space s {};
++    return ReadSpace(path, s) && CanWrite(s, bytes);
++}
++inline bool NeedsCleanup(const Space& s, bool draining) {
++    return !s.inodes_ok || s.free < Reserve(s) + 16 * MiB ||
++           s.free <= s.total * (draining ? 0.30L : 0.20L);
++}
++inline bool ReachedLow(const Space& s) {
++    return s.inodes_ok && s.free >= Reserve(s) + 16 * MiB &&
++           s.free >= s.total * 0.30L;
++}
++} // namespace storage
++} // namespace znp
+diff --git a/elegoo/extras/ai_camera/module/offload/offload_queue.h b/elegoo/extras/ai_camera/module/offload/offload_queue.h
+--- a/elegoo/extras/ai_camera/module/offload/offload_queue.h
++++ b/elegoo/extras/ai_camera/module/offload/offload_queue.h
+@@ -45,5 +45,12 @@
+     static std::vector<OffloadJob> ListJobs();
+ 
++    static bool AcknowledgeBackup(const std::string& id, const std::string& size,
++                                  const std::string& digest);
++    static bool CanCapture();
++    static std::size_t ReclaimCompletedFrames(bool dry_run, std::size_t limit,
++                                              bool stop_at_low = true);
++    static std::size_t MaintainStorage();
++
+     static bool MarkNotified(
+         const std::string& job_id
+     );
+diff --git a/elegoo/extras/ai_camera/module/offload/offload_queue.cpp b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+--- a/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
++++ b/elegoo/extras/ai_camera/module/offload/offload_queue.cpp
+@@ -2,5 +2,9 @@
+ #include "offload_queue.h"
+ 
++#include "storage_policy.h"
++#include <sys/file.h>
++#include <algorithm>
++#include <chrono>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -739,6 +743,146 @@
+     return jobs;
+ }
+ 
++// Receipt is accepted only for an existing verified completed result.
++bool OffloadQueue::AcknowledgeBackup(const std::string& id,
++                                    const std::string& size,
++                                    const std::string& digest) {
++    OffloadJob job;
++    if (!ReadJob(id, job) || job.state != "completed" ||
++        std::to_string(job.video_size) != size || job.sha256 != digest)
++        return false;
++    return AtomicWrite(QUEUE_ROOT + "/" + id + "/backup_ack",
++                       digest + " " + size);
++}
++
++bool OffloadQueue::CanCapture() {
++    // Budget one maximum-size frame plus room for metadata.
++    return Initialize() && storage::CanWrite(PICTURE_ROOT, 16 * storage::MiB) &&
++           storage::CanWrite(QUEUE_ROOT, 16 * storage::MiB);
++}
++
++namespace {
++bool NotNewer(const struct stat& a, const struct stat& b) {
++    return a.st_mtim.tv_sec < b.st_mtim.tv_sec ||
++        (a.st_mtim.tv_sec == b.st_mtim.tv_sec &&
++         a.st_mtim.tv_nsec <= b.st_mtim.tv_nsec);
++}
++struct Candidate {
++    OffloadJob job;
++    struct stat manifest;
++};
++}
++
++std::size_t OffloadQueue::ReclaimCompletedFrames(bool dry_run,
++                                                std::size_t limit,
++                                                bool stop_at_low) {
++    if (!Initialize() || limit == 0) return 0;
++    // The SSH helper uses the same lock, including during tar and upload.
++    int lock = open((QUEUE_ROOT + "/worker.lock").c_str(),
++                    O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (lock < 0) return 0;
++    struct LockGuard { int fd; ~LockGuard() { close(fd); } } guard{lock};
++    struct stat lock_st {};
++    if (fstat(lock, &lock_st) != 0 || !S_ISREG(lock_st.st_mode) ||
++        lock_st.st_uid != geteuid() || flock(lock, LOCK_EX | LOCK_NB) != 0)
++        return 0;
++
++    std::vector<Candidate> candidates;
++    DIR* dir = opendir(QUEUE_ROOT.c_str());
++    if (!dir) return 0;
++    while (auto* entry = readdir(dir)) {
++        const std::string id = entry->d_name;
++        if (!IsValidJobId(id)) continue;
++        const std::string path = QUEUE_ROOT + "/" + id;
++        Candidate c {};
++        std::string receipt;
++        if (!ReadJob(id, c.job) || c.job.state != "completed" ||
++            !IsRegularFile(path + "/notified") ||
++            !ReadText(path + "/backup_ack", receipt) ||
++            receipt != c.job.sha256 + " " + std::to_string(c.job.video_size) ||
++            lstat((path + "/job.json").c_str(), &c.manifest) != 0 ||
++            !S_ISREG(c.manifest.st_mode))
++            continue;
++        candidates.push_back(c);
++    }
++    closedir(dir);
++    std::sort(candidates.begin(), candidates.end(),
++        [](const Candidate& a, const Candidate& b) {
++            if (a.manifest.st_mtim.tv_sec != b.manifest.st_mtim.tv_sec)
++                return a.manifest.st_mtim.tv_sec < b.manifest.st_mtim.tv_sec;
++            if (a.manifest.st_mtim.tv_nsec != b.manifest.st_mtim.tv_nsec)
++                return a.manifest.st_mtim.tv_nsec < b.manifest.st_mtim.tv_nsec;
++            return a.job.id < b.job.id;
++        });
++
++    std::size_t count = 0;
++    for (const auto& c : candidates) {
++        const std::string frames = QUEUE_ROOT + "/" + c.job.id + "/frames";
++        if (!IsPrivateDirectory(frames)) continue;
++        int fd = open(frames.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        if (fd < 0) continue;
++        DIR* files = fdopendir(fd);
++        if (!files) { close(fd); continue; }
++        int original = open(c.job.picture_path.c_str(),
++                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        // Missing original is normal. Any other error is conservatively skipped.
++        if (original < 0 && errno != ENOENT) { closedir(files); continue; }
++        while (count < limit) {
++            if (stop_at_low) {
++                storage::Space s {};
++                if (!storage::ReadSpace(QUEUE_ROOT, s) || storage::ReachedLow(s))
++                    break;
++            }
++            auto* entry = readdir(files);
++            if (!entry) break;
++            const std::string name = entry->d_name;
++            if (!IsNumericJpeg(name) && name != "final.jpeg") continue;
++            struct stat frame {};
++            if (fstatat(fd, name.c_str(), &frame, AT_SYMLINK_NOFOLLOW) != 0 ||
++                !S_ISREG(frame.st_mode) || !NotNewer(frame, c.manifest)) continue;
++            // Do not touch new/reused originals. Unlink the original first,
++            // then the queue link; interruption leaves a recoverable queue link.
++            if (original >= 0) {
++                struct stat source {};
++                if (fstatat(original, name.c_str(), &source, AT_SYMLINK_NOFOLLOW) == 0) {
++                    if (source.st_dev == frame.st_dev && source.st_ino == frame.st_ino) {
++                        if (!NotNewer(source, c.manifest))
++                            continue;
++                        if (!dry_run && unlinkat(original, name.c_str(), 0) != 0)
++                            continue;
++                        if (!dry_run && fsync(original) != 0) continue;
++                    }
++                } else if (errno != ENOENT) continue;
++            }
++            if (dry_run || unlinkat(fd, name.c_str(), 0) == 0) ++count;
++        }
++        if (!dry_run) fsync(fd);
++        if (original >= 0) close(original);
++        closedir(files);
++        if (count >= limit) break;
++    }
++    return count;
++}
++
++std::size_t OffloadQueue::MaintainStorage() {
++    using Clock = std::chrono::steady_clock;
++    static auto last = Clock::time_point::min();
++    static bool draining = false;
++    const auto now = Clock::now();
++    if (last != Clock::time_point::min() &&
++        now - last < std::chrono::seconds(60)) return 0;
++    last = now;
++    if (!Initialize()) return 0;
++    storage::Space s {};
++    if (!storage::ReadSpace(QUEUE_ROOT, s)) return 0;
++    if (storage::ReachedLow(s)) draining = false;
++    if (!storage::NeedsCleanup(s, draining)) return 0;
++    draining = true;
++    const char* mode = std::getenv("CC2_STORAGE_MODE");
++    const bool dry_run = !mode || std::string(mode) != "safe";
++    return ReclaimCompletedFrames(dry_run, 128, true);
++}
++
+ bool OffloadQueue::MarkNotified(
+     const std::string& job_id) {
+ 
+diff --git a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+--- a/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
++++ b/elegoo/extras/ai_camera/module/camera/ai_camera.cpp
+@@ -161,6 +161,19 @@
+     } catch (const std::exception& e) {
+         SPDLOG_ERROR("Offload polling failed: {}", e.what());
+     }
++    // Never reclaim a capture while the camera is acquiring or finalizing it.
++    try {
++        std::unique_lock<std::mutex> capture_lock(jpeg_write_mutex_, std::try_to_lock);
++        if (capture_lock.owns_lock() && !aiCameraInfo_.isTimelapsePhotographyActive_) {
++            std::unique_lock<std::mutex> queue_lock(offload_mutex_, std::try_to_lock);
++            if (queue_lock.owns_lock()) {
++                const auto n = OffloadQueue::MaintainStorage();
++                if (n) SPDLOG_INFO("Storage maintenance candidates/removed: {}", n);
++            }
++        }
++    } catch (const std::exception& e) {
++        SPDLOG_WARN("Storage maintenance interrupted");
++    }
+ }
+ 
+ template <typename CameraT>
+@@ -285,5 +298,10 @@
+ template <typename CameraT>
+ void AICamera<CameraT>::TimeLapseStart(json &j_respond, std::string module_name, int t_frame, bool is_continue) {
++    std::lock_guard<std::mutex> lock(jpeg_write_mutex_);
++    if (!OffloadQueue::CanCapture()) {
++        MessageCmdFailed(j_respond, "TimeLapseStart", "Timelapse storage reserve");
++        return;
++    }
+     if (this->camera_ && this->aiCameraInfo_.isTimelapsePhotographyActive_ == false)
+     {
+         this->aiCameraInfo_.isTimelapsePhotographyActive_ = true;
+@@ -316,6 +334,10 @@
+         MessageCmdFailed(j_respond, "Capture", "NO Camera or isTimelapsePhotographyActive_ is not Start!!!");
+         return;
+     }
++    if (!OffloadQueue::CanCapture()) {
++        MessageCmdFailed(j_respond, "Capture", "Timelapse storage reserve");
++        return;
++    }
+     int length = 0;
+     bool get_frame = false;
+         int capture_attempts = 0;
+@@ -359,5 +381,5 @@
+         #else
+-            if (time_lapse_video_ && time_lapse_video_->IsComplete()) {
++            if (time_lapse_video_ && time_lapse_video_->IsComplete() && OffloadQueue::CanCapture()) {
+                 try {
+                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                     this->camera_->DiscardPendingMjpegFrames();

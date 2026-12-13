@@ -1,0 +1,60 @@
+name: V4.2 offline validation
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install native test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libssl-dev ffmpeg
+      - name: Prepare pinned source and run all tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          git clone --no-checkout https://github.com/elegooofficial/CentauriCarbon2.git "$work/upstream"
+          python3 -B scripts/prepare.py "$work/upstream" "$work/src"
+          CC2_SOURCE="$work/src" python3 -B -m unittest discover -s tests -v 2>&1 | tee "$work/results.txt"
+          if grep -Eq 'skipped=[1-9]|^Ran 0 tests' "$work/results.txt"; then
+            echo "Required regression coverage missing"
+            exit 1
+          fi
+  arm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make file curl ca-certificates
+      - name: Build ARM camera and helper (no publication)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          git clone --no-checkout https://github.com/elegooofficial/CentauriCarbon2.git "$work/upstream"
+          python3 -B scripts/prepare.py "$work/upstream" "$work/src"
+          curl --fail --location --retry 2 --output "$work/toolchain.tar.gz" https://codeload.github.com/OpenCentauri/arm-openwrt-linux-gnueabi-gcc/tar.gz/f4210c9d613a5e1cb4fc07a1b03bc35ab332f596
+          echo "57981908b316f4e5a0810d0568f54da90b5d1bad88dc3b6ff3a941deb9fa205a  $work/toolchain.tar.gz" | sha256sum --check
+          mkdir "$work/toolchain"
+          tar -xzf "$work/toolchain.tar.gz" -C "$work/toolchain" --strip-components=1
+          cd "$work/toolchain"
+          bash 00_repair_symlink
+          bash 01_make_executable
+          cd "$GITHUB_WORKSPACE"
+          bash scripts/build-arm.sh "$work/src" "$work/toolchain" "$work/arm"

@@ -1,4 +1,4 @@
-"""CC2 TimeLapse Offload V4.1. See README.md for configuration."""
+"""CC2 TimeLapse Offload V4.2 (experimental). See README.md."""
 
 import fcntl
 import hashlib
@@ -358,6 +358,112 @@ def upload(job_id, video):
     return result
 
 
+def sync_file(path):
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def durable_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    sync_directory(path.parent)
+
+
+def acknowledge_backup(destination):
+    job_id = destination.name
+    if not valid_id(job_id):
+        raise RuntimeError("Invalid backup directory")
+    result_path = destination / "result.json"
+    # The upload may have committed just before the response was lost. Query
+    # by ID rather than relying on list, which hides notified jobs.
+    result = (json.loads(result_path.read_text()) if result_path.is_file()
+              else remote("status", job_id))
+    video = destination / "video.mp4"
+    size = video.stat().st_size
+    digest = sha256_file(video)
+    if (result.get("id", job_id) != job_id or
+            result.get("state") != "completed" or
+            result.get("sha256") != digest or
+            result.get("video_size") != size):
+        raise RuntimeError("Local backup no longer matches upload")
+    sync_file(video)
+    if not result_path.is_file():
+        durable_json(result_path, result)
+    sync_file(result_path)
+    sync_directory(destination)
+    sync_directory(destination.parent)
+    reply = remote("ack_backup", job_id, str(size), digest)
+    if reply.get("ok") is not True:
+        raise RuntimeError("Printer did not accept backup receipt")
+    durable_json(destination / "backup-ack.json", {"sha256": digest, "video_size": size})
+
+
+def reconcile_backups(cursor=0):
+    # Retry a lost receipt even if the camera has hidden the notified job.
+    candidates = sorted(p for p in COMPLETED.iterdir()
+                        if valid_id(p.name) and p.is_dir()
+                        and (p / "video.mp4").is_file()
+                        and not (p / "backup-ack.json").is_file())
+    if not candidates:
+        return 0
+    start = cursor % len(candidates)
+    for offset in range(min(4, len(candidates))):
+        try:
+            acknowledge_backup(candidates[(start + offset) % len(candidates)])
+        except Exception as exc:
+            log.warning("Backup receipt deferred: %s", type(exc).__name__)
+    return start + 4
+
+
+def candidate_details(destination):
+    """Reuse only a locally validated, durable candidate from this job."""
+    video = destination / "video.mp4"
+    manifest = destination / "candidate.json"
+    if not video.is_file() or not manifest.is_file():
+        return None
+    try:
+        candidate = json.loads(manifest.read_text())
+        size = video.stat().st_size
+        digest = sha256_file(video)
+        if (candidate.get("id") != destination.name or
+                not 0 < size <= MAX_VIDEO_SIZE or
+                candidate.get("video_size") != size or
+                candidate.get("sha256") != digest):
+            return None
+        return candidate
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def recover_or_upload(job_id, destination, candidate):
+    video = destination / "video.mp4"
+    try:
+        result = remote("recover_upload", job_id,
+                        str(candidate["video_size"]), candidate["sha256"])
+    except subprocess.CalledProcessError:
+        # No matching published file, or an older helper. Retry the upload
+        # using exactly the same durable bytes; never re-encode on this path.
+        return upload(job_id, video)
+    if (result.get("id", job_id) != job_id or
+            result.get("state") != "completed" or
+            result.get("video_size") != candidate["video_size"] or
+            result.get("sha256") != candidate["sha256"]):
+        raise RuntimeError("Recovered video does not match local candidate")
+    return result
+
+
 def process_job(job):
     job_id = job["id"]
 
@@ -380,37 +486,43 @@ def process_job(job):
         encoding="utf-8"
     )
 
-    progress(job_id, 5)
-
-    frames = fetch_frames(job_id, directory)
-
-    progress(job_id, 20)
-
-    video = encode(job, frames, directory)
-
-    # Keep a local copy before uploading.
-
     destination = COMPLETED / job_id
     destination.mkdir(exist_ok=True)
-
     local_video = destination / "video.mp4"
+    candidate = candidate_details(destination)
 
-    local_temporary = destination / "video.part.mp4"
+    if candidate is not None:
+        result = recover_or_upload(job_id, destination, candidate)
+    else:
+        progress(job_id, 5)
+        frames = fetch_frames(job_id, directory)
+        progress(job_id, 20)
+        video = encode(job, frames, directory)
 
-    shutil.copy2(video, local_temporary)
-    local_temporary.replace(local_video)
+        # The candidate is persisted before uploading. A crash or lost
+        # connection must not force a new encode of a partly published job.
+        local_temporary = destination / "video.part.mp4"
+        shutil.copy2(video, local_temporary)
+        sync_file(local_temporary)
+        local_temporary.replace(local_video)
+        sync_directory(destination)
+        sync_directory(COMPLETED)
+        durable_json(destination / "candidate.json", {
+            "id": job_id, "video_size": local_video.stat().st_size,
+            "sha256": sha256_file(local_video)
+        })
+        result = upload(job_id, local_video)
 
-    result = upload(job_id, local_video)
-
-    (destination / "result.json").write_text(
-        json.dumps(result, indent=2),
-        encoding="utf-8"
-    )
+    durable_json(destination / "result.json", result)
 
     shutil.copy2(metadata, destination / "job.json")
+    try:
+        acknowledge_backup(destination)
+    except Exception as exc:
+        log.warning("Backup receipt deferred: %s", type(exc).__name__)
 
-    # Preserve the downloaded JPEGs during testing.
-    # No automatic deletion on the printer.
+    # Preserve downloaded JPEGs on the host. A matching receipt allows
+    # the printer to reclaim only completed and notified JPEGs in safe mode.
 
     log.info("Job completed")
 
@@ -435,9 +547,14 @@ def main():
     log.info("CC2 timelapse worker started")
 
     retry_after = {}
+    receipt_cursor = 0
+    next_receipt_check = 0
 
     while True:
         try:
+            if time.monotonic() >= next_receipt_check:
+                receipt_cursor = reconcile_backups(receipt_cursor)
+                next_receipt_check = time.monotonic() + 60
             jobs = remote("list")
 
             for job in jobs:

@@ -6,6 +6,7 @@ transport integrity only. Media encoding is covered by the worker tests.
 """
 
 import hashlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -42,7 +43,8 @@ class HelperTests(unittest.TestCase):
         elegoo = Path(os.environ["CC2_SOURCE"]).resolve() / "elegoo"
         module = elegoo / "extras/ai_camera/module/offload"
         # Fail before compiling if the production path layout has changed.
-        for source, expected in ((module / "offload_queue.h", 0),
+        for source, expected in ((module / "storage_policy.h", 0),
+                                 (module / "offload_queue.h", 0),
                                  (module / "offload_queue.cpp", 3),
                                  (TESTS.parent / "helper/main.cpp", 2),
                                  (TESTS / "queue_fixture.cpp", 0)):
@@ -99,6 +101,85 @@ class HelperTests(unittest.TestCase):
     def claim(self):
         self.enqueue()
         self.assertEqual(self.request(f"claim {JOB}")["state"], "processing")
+
+    def test_storage_gc_requires_receipt_and_notification(self):
+        self.claim()
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+        self.request(UPLOAD, PAYLOAD)
+        self.invoke(self.fixture, "notify", JOB)
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+        self.request(f"ack_backup {JOB} {len(PAYLOAD)} {'0' * 64}", ok=False)
+        self.request(f"ack_backup {JOB} {len(PAYLOAD)} {DIGEST}")
+        self.assertEqual(self.invoke(self.fixture, "audit", NAME).strip(), b"3")
+        self.assertEqual(len(list((self.job / "frames").iterdir())), 3)
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"3")
+        self.assertEqual(list((self.job / "frames").iterdir()), [])
+        self.assertEqual(list(self.pictures.iterdir()), [])
+        self.assertEqual(self.video.read_bytes(), PAYLOAD)
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+
+    def authorize_gc(self, name=NAME):
+        job_id = hashlib.sha256(name.encode()).hexdigest()
+        self.invoke(self.fixture, "enqueue", name)
+        self.request(f"claim {job_id}")
+        self.request(f"upload {job_id} {len(PAYLOAD)} {DIGEST}", PAYLOAD)
+        self.request(f"ack_backup {job_id} {len(PAYLOAD)} {DIGEST}")
+        self.invoke(self.fixture, "notify", job_id)
+        return self.queue / job_id
+
+    def test_gc_fifo_and_batch_limit(self):
+        old = self.authorize_gc()
+        name = "Other capture"
+        pictures = self.pictures.with_name(name)
+        pictures.mkdir()
+        (pictures / "0001.jpeg").write_bytes(b"new")
+        new = self.authorize_gc(name)
+        # Force the creation order independently of clock resolution.
+        os.utime(old / "job.json", ns=(1_000_000_000, 2_000_000_000))
+        for frame in (old / "frames").iterdir():
+            os.utime(frame, ns=(1_000_000_000, 1_000_000_000))
+        self.assertEqual(self.invoke(self.fixture, "gc-one", NAME).strip(), b"1")
+        self.assertEqual(len(list((old / "frames").iterdir())), 2)
+        self.assertEqual(len(list((new / "frames").iterdir())), 1)
+
+    def test_gc_lock_and_pending_worker_offline(self):
+        self.enqueue()
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+        self.assertEqual(len(list((self.job / "frames").iterdir())), 3)
+        self.authorize_gc()
+        with (self.queue / "worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+            self.request("list", ok=False)
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"3")
+
+    def test_gc_interrupted_unlink_reused_and_modified_sources(self):
+        self.authorize_gc()
+        # Simulate interruption between original unlink and queue unlink.
+        (self.pictures / "0001.jpeg").unlink()
+        # A new inode with the same name must not be deleted.
+        (self.pictures / "0001.jpeg").write_bytes(b"new capture")
+        # In-place modification of a shared inode must preserve both links.
+        modified = self.pictures / "0002.jpeg"
+        modified.write_bytes(b"changed")
+        future = (self.job / "job.json").stat().st_mtime_ns + 2_000_000_000
+        os.utime(modified, ns=(future, future))
+        (self.pictures / "unrelated.txt").write_text("keep")
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"2")
+        self.assertEqual((self.pictures / "0001.jpeg").read_bytes(), b"new capture")
+        self.assertEqual((self.job / "frames" / "0002.jpeg").read_bytes(), b"changed")
+        self.assertTrue((self.pictures / "unrelated.txt").is_file())
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+
+    def test_gc_waits_for_notification_and_status_survives_it(self):
+        self.claim()
+        self.request(UPLOAD, PAYLOAD)
+        self.request(f"ack_backup {JOB} {len(PAYLOAD)} {DIGEST}")
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"0")
+        self.invoke(self.fixture, "notify", JOB)
+        self.assertEqual(self.request("list"), [])
+        self.assertEqual(self.request(f"status {JOB}")["sha256"], DIGEST)
+        self.assertEqual(self.invoke(self.fixture, "gc", NAME).strip(), b"3")
 
     def test_enqueue_is_idempotent_and_protects_frames(self):
         (self.pictures / "notes.txt").write_text("ignored")
@@ -199,6 +280,19 @@ class HelperTests(unittest.TestCase):
         self.invoke(self.fixture, "notify", JOB)
         self.assertEqual(self.request("list"), [])
         self.assertEqual((self.job / "notified").read_text(), "1")
+
+    def test_recover_upload_after_publication_before_state_commit(self):
+        self.claim()
+        # Simulate the durable link after publication, before result/state commit.
+        self.video.write_bytes(PAYLOAD)
+        self.assertEqual(self.request(f"status {JOB}")["state"], "processing")
+        self.request(f"recover_upload {JOB} {len(PAYLOAD)} {'0' * 64}", ok=False)
+        self.assertEqual(self.request(f"status {JOB}")["state"], "processing")
+        result = self.request(f"recover_upload {JOB} {len(PAYLOAD)} {DIGEST}")
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["sha256"], DIGEST)
+        self.assertEqual(self.video.read_bytes(), PAYLOAD)
+        self.assertEqual(self.request(f"recover_upload {JOB} {len(PAYLOAD)} {DIGEST}"), result)
 
     def test_bad_upload_does_not_publish_or_leave_partial_files(self):
         self.claim()

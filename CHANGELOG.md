@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-13 · V4.2 storage management (v4.2.0-alpha.1)
+
+- Add a projected free-space and inode guard for JPEG acquisition and MP4 uploads.
+- Require completed state, notification and a durable worker backup receipt before reclaiming old JPEGs.
+- Count eligible JPEGs in audit mode by default. Optional cleanup processes older captures first.
+- Retain MP4s, pending and failed jobs, and queue metadata. Reuse an existing MP4 on interrupted uploads after a matching hash and size check.
+- Passed 38 offline tests and built both ARM targets. Hardware validation is pending CC2 Control.
+- Keep cleanup disabled. Reusing job names after a queue reset can select a stale local MP4. See the [storage guide](docs/storage.md).
+
 ## 2026-12-12 · V4.1 experimental source release
 
 - Recovered the 16 earlier camera checkpoints and the pre-V4, pre-integration, V4 and V4.1 source states. Preserved patch order and restored the ELEGOO header.

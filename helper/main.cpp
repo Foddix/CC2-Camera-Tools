@@ -1,5 +1,6 @@
 
 #include "offload_queue.h"
+#include "storage_policy.h"
 #include "json.hpp"
 
 #include <openssl/sha.h>
@@ -455,6 +456,60 @@ void UpdateProgress(const std::string& id,
     PrintOK();
 }
 
+void PublishResult(const OffloadJob& job, uint64_t expected_size,
+                   const std::string& expected_hash) {
+    const std::string& id = job.id;
+    Json result;
+
+    result["video_path"] = job.video_path;
+    result["video_size"] = expected_size;
+    result["sha256"] = expected_hash;
+
+    const std::string path = JobPath(id);
+
+    AtomicWrite(
+        path + "/result.json",
+        result.dump(2)
+    );
+
+    AtomicWrite(
+        path + "/progress",
+        "100"
+    );
+
+    // Lo stato viene pubblicato per ultimo.
+
+    AtomicWrite(
+        path + "/state",
+        "completed"
+    );
+
+    PrintJson(JobJson(LoadJob(id)));
+}
+
+// Recover a publication interrupted after link/fsync but before state commit.
+// Never rewrite the MP4; require the worker's independently stored digest.
+void RecoverUpload(const std::string& id, const std::string& size_text,
+                   const std::string& expected_hash) {
+    OffloadJob job = LoadJob(id);
+    Require(job.state == "processing" || job.state == "completed",
+            "Job cannot recover video");
+    Require(ValidHex(expected_hash), "Invalid SHA-256");
+    const uint64_t expected_size = ParseSize(size_text);
+    Require(HashExistingFile(job.video_path, expected_size) == expected_hash,
+            "Existing video SHA-256 mismatch");
+    if (job.state == "completed") {
+        Require(job.sha256 == expected_hash && job.video_size == expected_size,
+                "Completed metadata mismatch");
+        PrintJson(JobJson(job));
+        return;
+    }
+    // Reserve room only for metadata, not a second full MP4.
+    Require(znp::storage::CanWrite(ROOT, 65536), "Insufficient metadata reserve");
+    SyncDirectory(VIDEO_ROOT);
+    PublishResult(job, expected_size, expected_hash);
+}
+
 void UploadVideo(const std::string& id,
                  const std::string& size_text,
                  const std::string& expected_hash) {
@@ -474,6 +529,9 @@ void UploadVideo(const std::string& id,
 
     const uint64_t expected_size =
         ParseSize(size_text);
+
+    Require(znp::storage::CanWrite(VIDEO_ROOT, expected_size),
+            "Insufficient video storage reserve");
 
     // File temporaneo sul disco persistente.
 
@@ -566,32 +624,7 @@ void UploadVideo(const std::string& id,
 
     SyncDirectory(VIDEO_ROOT);
 
-    Json result;
-
-    result["video_path"] = job.video_path;
-    result["video_size"] = expected_size;
-    result["sha256"] = expected_hash;
-
-    const std::string path = JobPath(id);
-
-    AtomicWrite(
-        path + "/result.json",
-        result.dump(2)
-    );
-
-    AtomicWrite(
-        path + "/progress",
-        "100"
-    );
-
-    // Lo stato viene pubblicato per ultimo.
-
-    AtomicWrite(
-        path + "/state",
-        "completed"
-    );
-
-    PrintJson(JobJson(LoadJob(id)));
+    PublishResult(job, expected_size, expected_hash);
 }
 
 void FailJob(const std::string& id) {
@@ -694,6 +727,9 @@ int main() {
         if (action == "list" && args.size() == 1) {
             ListJobs();
 
+        } else if (action == "status" && args.size() == 2) {
+            PrintJson(JobJson(LoadJob(args[1])));
+
         } else if (action == "claim" && args.size() == 2) {
             ClaimJob(args[1]);
 
@@ -705,6 +741,14 @@ int main() {
 
         } else if (action == "upload" && args.size() == 4) {
             UploadVideo(args[1], args[2], args[3]);
+
+        } else if (action == "recover_upload" && args.size() == 4) {
+            RecoverUpload(args[1], args[2], args[3]);
+
+        } else if (action == "ack_backup" && args.size() == 4) {
+            Require(OffloadQueue::AcknowledgeBackup(args[1], args[2], args[3]),
+                    "Backup receipt does not match completed video");
+            PrintOK();
 
         } else if (action == "fail" && args.size() == 2) {
             FailJob(args[1]);
