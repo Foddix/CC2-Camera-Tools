@@ -3,13 +3,22 @@
 **CC2 TimeLapse Offload V4.2 · Alpha 1 · ELEGOO Centauri Carbon 2**
 
 > [!WARNING]
-> **Unstable pre-release.** Hardware validation is waiting for CC2 Control. Use this version for offline evaluation only. Keep the default `audit` mode. The optional `safe` setting can permanently delete JPEGs. Read the [storage risks](docs/storage.md#known-risk-when-a-job-name-is-reused) before testing.
+> **Unstable pre-release.** Use V4.2 for offline evaluation only while hardware validation is pending. Keep the default `audit` mode. The optional `safe` setting can permanently delete JPEGs. Read the [storage risks](docs/storage.md#known-risk-when-a-job-name-is-reused) before testing.
 
 The camera service captures JPEGs on the printer. A Linux worker picks them up, encodes the MP4 on another machine and returns a verified copy. V4.1 queues a completed capture automatically, even when the printer never sends `composite_video`. The project also includes the 720p live-view changes that preceded offload.
 
 **V4.2 adds storage management.** The camera and helper check available space before writing. The worker can recover interrupted uploads and confirm an MP4 backup. By default the maintenance pass counts eligible JPEGs without deleting them.
 
-**Validation, 13 December 2026.** All 38 offline tests passed and the ARM camera and helper built successfully. No V4.2 print has been validated on hardware. Official firmware `02.02.00.03` has no verified deployment path in this project. The release includes source code only.
+## Printer prerequisites
+
+The only printer setup documented here requires [Centauri Carbon 2 Community Firmware](https://github.com/Neme77/centauri-carbon-2-community) with **CC2 Control installed and SSH access enabled**. The firmware provides SSH access. A CC2 Control web panel update alone cannot add it to stock ELEGOO firmware.
+
+- **Installation** requires administrator access to run the modified camera service and install the [offload helper](docs/installation.md#experimental-device-setup) on the printer.
+- **Time-lapse offload** requires the [Linux worker](worker/README.md) to reach the printer over SSH. It uses a dedicated key restricted to the helper to fetch JPEGs and return the finished MP4. The worker must verify the printer's SSH host key.
+
+Stock ELEGOO firmware, including `02.02.00.03`, is unsupported for deployment. You can [build and test offline](#start-offline) without a printer, CC2 Control or SSH access.
+
+**Validation, 13 December 2026.** All 38 offline tests passed and the ARM camera and helper built successfully. No V4.2 print has been validated on hardware. The release includes source code only.
 
 ## What to review first
 
